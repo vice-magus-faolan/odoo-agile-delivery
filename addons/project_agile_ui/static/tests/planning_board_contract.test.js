@@ -100,7 +100,7 @@ test("project_agile_ui registers and renders a planning workspace", async () => 
   expect(".o_agile_planning_board").toHaveAttribute("aria-busy", "false");
   expect(".o_agile_planning_board__sprint").toHaveCount(1);
   expect(".o_agile_planning_board__sprint").toHaveText(
-    "Sprint 7\n\nDelivery Team · active\n\nShip the planning board\n\nCurrent: 8 points · Committed for visible assigned work: 5 points"
+    "Sprint 7\n\nDelivery Team · active\n\nShip the planning board\n\nCurrent (filtered): 8 points · Committed for visible assigned work: 5 points"
   );
   expect(".o_agile_planning_board__backlog-task").toHaveCount(1);
   expect(".o_agile_planning_board button").toHaveCount(8);

@@ -77,6 +77,26 @@ It lists Tasks in every state, including Done and Cancelled, and leaves out arch
 Tasks and templates.
 Milestone controls and badges are absent when the Project disables milestones.
 
+## Advisory Sprint capacity
+
+Each Sprint shows **Advisory team capacity**, its manual assumption and separate points
+and hours allocated. **Not set** is different from zero capacity. Open the Sprint name
+to configure it as a Scrum master or Project administrator; ordinary readers can only
+view it. See [capacity setup and scope](https://github.com/vice-magus-faolan/odoo-agile-delivery/tree/19.0/addons/project_scrum#set-advisory-capacity).
+
+This summary covers all your visible active assigned non-template work for that Sprint
+and team, including Done and Canceled work. Milestone filters, loaded cards and paging
+do not narrow it. Other teams remain separate. It shows total allocation, not remaining
+effort, and cannot include hidden work. The existing **Current (filtered)** and
+**Committed for visible assigned work** point figures still follow the card filters.
+
+Only the chosen capacity unit has a remaining-capacity or over-capacity comparison.
+The other unit and work with missing, zero or negative estimates are shown separately;
+they are not covered by that comparison. A remaining balance with unestimated work is
+not a claim that everything fits. Use **Refresh** after native edits. Warnings never
+move work or rewrite commitment or historical metrics. Leave, calendar, per-person and
+velocity calculations are not supplied; the visible manual assumption is not a promise.
+
 After a rejected change, the board refreshes. Review current placement before
 retrying. If a page load fails, **Retry** requests that page again; a changed
 planning page reloads the first page. If a stale-data warning appears, reload the page or reopen Sprint Planning

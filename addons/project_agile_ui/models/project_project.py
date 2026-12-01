@@ -64,6 +64,7 @@ class ProjectProject(models.Model):
         sprint_tasks, next_task = self._get_agile_planning_sprint_tasks(
             sprints, task_domain, task_cursor, scope
         )
+        capacity = sprints._get_capacity_comparisons()
         current_points, item_counts = self._get_current_sprint_points(task_domain)
         committed_points = self._get_committed_sprint_points(sprints, task_domain)
         backlog_tasks, next_cursor = self._get_agile_planning_backlog(
@@ -122,6 +123,7 @@ class ProjectProject(models.Model):
                         self._serialize_agile_planning_task(task, milestone_names)
                         for task in sprint_tasks[sprint.id]
                     ],
+                    "capacity": capacity[sprint.id],
                     "item_count": item_counts.get(sprint.id, 0),
                     "current_points": current_points.get(sprint.id, 0.0),
                     "committed_points": committed_points.get(sprint.id, 0.0),
@@ -424,10 +426,29 @@ class ProjectProject(models.Model):
                 ("project_id", "=", project.id),
                 ("company_id", "in", [False, *self.env.companies.ids]),
                 ("state", "in", ["draft", "active"]),
-                ("team_id.active", "=", True),
+                (
+                    "team_id",
+                    "in",
+                    self.env["project.agile.team"]._search(
+                        [
+                            ("project_id", "=", project.id),
+                            ("active", "=", True),
+                        ]
+                    ),
+                ),
             ]
             + ([("team_id", "=", team.id)] if team else []),
-            ["name", "team_id", "state", "goal", "write_date"],
+            [
+                "name",
+                "team_id",
+                "state",
+                "goal",
+                "write_date",
+                "project_id",
+                "capacity_unit",
+                "capacity_amount",
+                "capacity_note",
+            ],
             [("state", "asc"), ("id", "desc")],
             _SPRINT_LIMIT,
             cursor,

@@ -122,6 +122,12 @@
         <div class="o_agile_planning_board__fallbacks">
           <button
             type="button"
+            class="btn btn-secondary o_agile_planning_board__refresh"
+            t-att-disabled="state.loading or state.mutating"
+            t-on-click="() => this.load()"
+          >Refresh</button>
+          <button
+            type="button"
             class="btn btn-secondary o_agile_planning_board__open-sprints"
             t-on-click="openSprintsFallback"
           >
@@ -176,6 +182,15 @@
           aria-labelledby="agile-planning-sprints"
         >
           <h2 id="agile-planning-sprints">Sprints</h2>
+          <details class="o_agile_planning_board__capacity-help">
+            <summary>Capacity scope and assumptions</summary>
+            <p
+            >Capacity uses complete caller-visible assigned load for each Sprint and team, independent of card filters and pages. Includes completed and canceled work; excludes archived and template work. This is allocation, not remaining effort.</p>
+            <p
+            >Only the selected unit is compared. Other-unit and unestimated work are not covered. Zero or negative task estimates count as unestimated. Open the Sprint to edit its manual assumption, then Refresh.</p>
+            <p
+            >Advisory, not a delivery promise. Leave, calendars, per-person allocation and velocity suggestions are not calculated.</p>
+          </details>
           <div
             t-if="state.pages.sprints or state.pageCursors.sprint_cursor"
             class="o_agile_planning_board__sprint-pages"
@@ -239,8 +254,54 @@
               <p t-if="sprint.goal">
                 <span t-esc="sprint.goal" />
               </p>
+              <section
+                t-if="sprint.capacity"
+                class="o_agile_planning_board__capacity"
+                aria-label="Advisory team capacity"
+              >
+                <h3 class="h6">Advisory team capacity</h3>
+                <p class="o_agile_planning_board__capacity-assumption">
+                  Manual assumption:
+                  <t t-if="sprint.capacity.unit">
+                  <span t-esc="sprint.capacity.amount" />
+                  <t
+                    t-esc="sprint.capacity.unit === &apos;points&apos; ? &apos;points&apos; : &apos;hours&apos;"
+                  />
+                </t>
+                  <t t-else="">Not set</t>
+                  <span t-if="sprint.capacity.note"> — <t
+                  t-esc="sprint.capacity.note"
+                /></span>
+                </p>
+                <ul>
+                  <li
+                    t-foreach="sprint.capacity.loads"
+                    t-as="load"
+                    t-key="load.unit"
+                    t-att-data-capacity-unit="load.unit"
+                  >
+                    <span t-esc="load.load" /> <t
+                    t-esc="load.unit === &apos;points&apos; ? &apos;points&apos; : &apos;hours&apos;"
+                  /> allocated ·
+                    <span t-esc="load.estimated_items" /> estimated items ·
+                    <span t-esc="load.unestimated_items" /> unestimated items
+                    <t t-if="sprint.capacity.unit === load.unit">
+                      · <span t-esc="load.remaining" /> remaining capacity
+                      <strong
+                    t-if="load.overflow"
+                    class="text-danger"
+                    role="alert"
+                  > · Over capacity by <span t-esc="load.overflow" /> <t
+                    t-esc="load.unit"
+                  /></strong>
+                    </t>
+                  </li>
+                </ul>
+              </section>
               <p>
-                                Current: <span t-esc="sprint.current_points" /> points ·
+                                Current (filtered): <span
+                t-esc="sprint.current_points"
+              /> points ·
                                 Committed for visible assigned work: <span
                 t-esc="sprint.committed_points"
               /> points

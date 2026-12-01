@@ -7,3 +7,4 @@ from . import test_keyboard_commands
 from . import test_swimlanes
 from . import test_wip
 from . import test_roadmap
+from . import test_capacity

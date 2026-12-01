@@ -182,7 +182,10 @@
           aria-labelledby="agile-planning-sprints"
         >
           <h2 id="agile-planning-sprints">Sprints</h2>
-          <details class="o_agile_planning_board__capacity-help">
+          <details
+            class="o_agile_planning_board__capacity-help"
+            t-if="state.sprints.length"
+          >
             <summary>Capacity scope and assumptions</summary>
             <p
             >Capacity uses complete caller-visible assigned load for each Sprint and team, independent of card filters and pages. Includes completed and canceled work; excludes archived and template work. This is allocation, not remaining effort.</p>

@@ -1,8 +1,31 @@
 import {registry} from "@web/core/registry";
 
+function openPlanningBoard() {
+  return [
+    {
+      trigger: ".o_form_view .o-form-buttonbox",
+      async run(actions) {
+        // Optional addons can move this stat button into native overflow.
+        if (
+          !document.querySelector(
+            ".o_form_view button[name=action_open_agile_planning]"
+          )
+        ) {
+          await actions.click(".o_form_view .o_button_more");
+        }
+      },
+    },
+    {
+      // Native dropdown content is rendered outside the Project form.
+      trigger: "button[name=action_open_agile_planning]",
+      run: "click",
+    },
+  ];
+}
+
 registry.category("web_tour.tours").add("agile_capacity_reader", {
   steps: () => [
-    {trigger: ".o_form_view button[name=action_open_agile_planning]", run: "click"},
+    ...openPlanningBoard(),
     {
       trigger:
         ".o_agile_planning_board__sprint:contains(Unset capacity Sprint) .o_agile_planning_board__capacity-assumption:contains(Not set)",
@@ -64,7 +87,7 @@ registry.category("web_tour.tours").add("agile_capacity_reader", {
 
 registry.category("web_tour.tours").add("agile_capacity_edit", {
   steps: () => [
-    {trigger: ".o_form_view button[name=action_open_agile_planning]", run: "click"},
+    ...openPlanningBoard(),
     {
       trigger: ".o_agile_planning_board__sprint button:contains(Alpha capacity Sprint)",
       run: "click",
@@ -92,7 +115,7 @@ registry.category("web_tour.tours").add("agile_capacity_edit", {
 
 registry.category("web_tour.tours").add("agile_capacity_updated", {
   steps: () => [
-    {trigger: ".o_form_view button[name=action_open_agile_planning]", run: "click"},
+    ...openPlanningBoard(),
     {
       trigger:
         ".o_agile_planning_board__sprint:contains(Alpha capacity Sprint) .o_agile_planning_board__capacity-assumption:contains(2 points)",

@@ -96,10 +96,13 @@ registry.category("web_tour.tours").add("agile_capacity_edit", {
       trigger: ".o_form_view .o_field_widget[name=capacity_amount] input",
       run: "edit 2",
     },
-    {trigger: ".o_form_button_save", run: "click"},
+    {
+      trigger: ".o_form_status_indicator_buttons:not(.invisible) .o_form_button_save",
+      run: "click",
+    },
     {
       trigger:
-        ".o_form_view:not(.o_form_dirty) .o_field_widget[name=capacity_amount] input",
+        ".o_form_view:has(.o_form_status_indicator_buttons.invisible) .o_field_widget[name=capacity_amount] input",
       run() {
         if (
           Number(

@@ -120,3 +120,53 @@ test("project_agile_ui roadmap discards late old-scope responses and clears refu
   expect("tbody button").toHaveCount(0);
   expect(".o_agile_roadmap").not.toHaveText(/secret server details/);
 });
+
+test("project_agile_ui roadmap resets Milestone grouping to Type when switching Projects", async () => {
+  const work = {
+    items: [
+      {
+        ...snapshot.work.items[0],
+        type: {id: 10, name: "Epic"},
+        milestone: {id: 7, name: "Release"},
+      },
+      {
+        ...snapshot.work.items[0],
+        id: 2,
+        key: "RM-2",
+        name: "Story work",
+        type: {id: 11, name: "Story"},
+        milestone: {id: 7, name: "Release"},
+      },
+    ],
+    total: 2,
+    next_cursor: false,
+  };
+  const enabled = {...snapshot, work};
+  const disabled = {
+    ...snapshot,
+    project: {...snapshot.project, id: 43, name: "Without milestones"},
+    show_milestones: false,
+    work: {...work, items: work.items.map((item) => ({...item, milestone: false}))},
+    milestones: {items: [], total: 0, next_cursor: false},
+  };
+  const roadmap = await mountRoadmap(async (_model, _method, args) =>
+    args[0] === 43 ? disabled : enabled
+  );
+  await contains("#roadmap-group").select("milestone");
+  expect(roadmap.state.grouping).toBe("milestone");
+  expect("th[scope=rowgroup]").toHaveCount(1);
+  expect("th[scope=rowgroup]").toHaveText("Release — 2 on this page");
+
+  await roadmap.selectProject([{id: 43, display_name: "Without milestones"}]);
+  await animationFrame();
+  expect(roadmap.state.grouping).toBe("type");
+  expect("#roadmap-group").toHaveValue("type");
+  expect("#roadmap-group option[value=milestone]").toHaveCount(0);
+  expect("th[scope=rowgroup]").toHaveCount(2);
+  expect("tbody:has([data-task-id='1']) th[scope=rowgroup]").toHaveText(
+    "Epic — 1 on this page"
+  );
+  expect("tbody:has([data-task-id='2']) th[scope=rowgroup]").toHaveText(
+    "Story — 1 on this page"
+  );
+});

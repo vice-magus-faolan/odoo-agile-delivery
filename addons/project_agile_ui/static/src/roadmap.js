@@ -72,6 +72,7 @@ export class AgileRoadmap extends Component {
     this.state.team = false;
     this.state.milestone = false;
     this.state.itemType = false;
+    this.state.grouping = "type";
     return this.load();
   }
 

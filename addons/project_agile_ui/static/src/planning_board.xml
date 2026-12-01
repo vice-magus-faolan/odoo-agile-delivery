@@ -262,12 +262,10 @@
                 <h3 class="h6">Advisory team capacity</h3>
                 <p class="o_agile_planning_board__capacity-assumption">
                   Manual assumption:
-                  <t t-if="sprint.capacity.unit">
-                  <span t-esc="sprint.capacity.amount" />
-                  <t
-                    t-esc="sprint.capacity.unit === &apos;points&apos; ? &apos;points&apos; : &apos;hours&apos;"
-                  />
-                </t>
+                  <span
+                  t-if="sprint.capacity.unit"
+                  t-esc="sprint.capacity.amount + &apos; &apos; + sprint.capacity.unit"
+                />
                   <t t-else="">Not set</t>
                   <span t-if="sprint.capacity.note"> — <t
                   t-esc="sprint.capacity.note"

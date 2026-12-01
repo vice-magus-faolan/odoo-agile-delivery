@@ -157,6 +157,13 @@ class TestSprintCapacity(TransactionCase):
         )
         self.env.invalidate_all()
         self.assertEqual(self._comparison()["loads"][1]["load"], 0)
+        self._task(
+            "Template allocation",
+            self.point_type,
+            is_template=True,
+            agile_story_points=8,
+        )
+        self.assertEqual(self._comparison()["loads"][0]["load"], 3)
         self.point_task.active = False
         self.assertEqual(self._comparison()["loads"][0]["load"], 0)
         self.assertEqual(
@@ -188,8 +195,11 @@ class TestSprintCapacity(TransactionCase):
         self.project.write({"privacy_visibility": "followers"})
         with self.assertRaises(AccessError), self.cr.savepoint():
             self.sprint.write({"capacity_unit": "hours"})
-        with self.assertRaises(AccessError):
-            self._comparison()
+        self.assertFalse(
+            self.env["project.sprint"]
+            .with_user(self.reader)
+            .search([("id", "=", self.sprint.id)])
+        )
         self.project.write({"privacy_visibility": "employees"})
         self.sprint.write({"capacity_unit": "hours"})
         company = self.env["res.company"].create({"name": "Foreign capacity company"})
@@ -214,5 +224,8 @@ class TestSprintCapacity(TransactionCase):
         )
         with self.assertRaises(AccessError), self.cr.savepoint():
             other.with_user(self.planner).write({"capacity_unit": "hours"})
-        with self.assertRaises(AccessError):
-            other.with_user(self.reader)._get_capacity_comparisons()
+        self.assertFalse(
+            self.env["project.sprint"]
+            .with_user(self.reader)
+            .search([("id", "=", other.id)])
+        )

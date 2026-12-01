@@ -68,14 +68,16 @@ Reads use batched current-user ORM queries and grouped sums rather than per-card
 queries. Fetch the fields consumed by card and version serialization together, including
 Task team and Sprint identity and write timestamps, instead of implicit full-record
 reads. Keep the native payload/query-budget regressions, including increased team/card
-counts with empty ORM caches; representative snapshots remain bounded to twelve SQL
+counts with empty ORM caches; representative snapshots remain bounded to thirteen SQL
 queries on initial pages, plus at most one anchor lookup for each active new
-continuation (up to fifteen queries with all three cursors), not a full-render or
-deployment latency SLA. Two additional constant grouped queries provide whole-Sprint
-capacity allocation and unestimated counts without changing the filtered points
-contract. Counts still share the existing points aggregation; continuation lookups
-validate current scope without per-card queries. Native Sprint and planning-scoped
-backlog lists remain read/navigation fallbacks with the same permissions.
+continuation (up to sixteen queries with all three cursors), not a full-render or
+deployment latency SLA. Two grouped queries and one native template-domain expansion
+provide whole-Sprint capacity allocation and unestimated counts without changing the
+filtered points contract. The template predicate is expanded once within each read, not
+separately for each aggregate. Counts still share the existing points aggregation;
+continuation lookups validate current scope without per-card queries. Native Sprint and
+planning-scoped backlog lists remain read/navigation fallbacks with the same
+permissions.
 
 ## Explicit planning changes
 
@@ -188,9 +190,10 @@ stage validation. The action clears old cards during every request, discards lat
 responses/navigation after filter changes or unmount, and exposes safe errors,
 First/Next controls, semantic headers, ordinary focusable buttons and a labeled scroll
 region. The existing planning snapshot/query budgets are unchanged; the separate matrix
-adds bounded ancestry reads, not an extension to that snapshot's twelve-query contract.
-Native ORM/window/permission regressions, Hoot rendering/stale-request coverage and a
-real non-admin browser tour cover this boundary through normal addon discovery.
+adds bounded ancestry reads, not an extension to that snapshot's thirteen-query
+contract. Native ORM/window/permission regressions, Hoot rendering/stale-request
+coverage and a real non-admin browser tour cover this boundary through normal addon
+discovery.
 
 ## Verification and consequences
 

@@ -217,7 +217,7 @@ class TestPlanningMilestones(HttpCase):
         self.env.invalidate_all()
         count = self.cr.sql_log_count
         snapshot = self._snapshot()
-        self.assertLessEqual(self.cr.sql_log_count - count, 12)
+        self.assertLessEqual(self.cr.sql_log_count - count, 13)
         self.assertEqual(len(snapshot["backlog"]["items"]), 50)
         self.assertTrue(snapshot["backlog"]["next_cursor"])
         self.assertTrue(all(row["milestone"] for row in snapshot["backlog"]["items"]))

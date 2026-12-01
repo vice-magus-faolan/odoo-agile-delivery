@@ -350,7 +350,7 @@ class TestProjectAgilePlanningSnapshot(TransactionCase):
         snapshot = self._snapshot()
         query_count = self.cr.sql_log_count - query_count
 
-        self.assertLessEqual(query_count, 12)
+        self.assertLessEqual(query_count, 13)
         self.assertEqual(len(snapshot["sprints"]), 3)
         self.assertEqual(sum(len(sprint["items"]) for sprint in snapshot["sprints"]), 3)
         self.assertEqual(len(snapshot["backlog"]["items"]), 50)
@@ -374,7 +374,7 @@ class TestProjectAgilePlanningSnapshot(TransactionCase):
         snapshot = self._snapshot()
         query_count = self.cr.sql_log_count - query_count
 
-        self.assertLessEqual(query_count, 12)
+        self.assertLessEqual(query_count, 13)
         self.assertEqual(len(snapshot["teams"]), 9)
         self.assertEqual(len(snapshot["sprints"]), 8)
         self.assertEqual(
@@ -446,7 +446,7 @@ class TestProjectAgilePlanningSnapshot(TransactionCase):
             self.env.invalidate_all()
             count = self.cr.sql_log_count
             page = model.get_agile_planning_snapshot(self.project.id, **options)
-            self.assertLessEqual(self.cr.sql_log_count - count, 14)
+            self.assertLessEqual(self.cr.sql_log_count - count, 15)
             self.assertLessEqual(len(page["sprints"]), 20)
             rows = page["sprints"]
             seen_sprints.extend(row["id"] for row in rows)
@@ -469,7 +469,7 @@ class TestProjectAgilePlanningSnapshot(TransactionCase):
                 page = model.get_agile_planning_snapshot(
                     self.project.id, **options, task_cursor=page["pages"]["tasks"]
                 )
-                self.assertLessEqual(self.cr.sql_log_count - count, 14)
+                self.assertLessEqual(self.cr.sql_log_count - count, 15)
                 rows = page["sprints"]
             if not page["pages"]["sprints"]:
                 break
@@ -486,7 +486,7 @@ class TestProjectAgilePlanningSnapshot(TransactionCase):
             task_cursor=second["pages"]["tasks"],
             team_cursor=first["pages"]["teams"],
         )
-        self.assertLessEqual(self.cr.sql_log_count - count, 15)
+        self.assertLessEqual(self.cr.sql_log_count - count, 16)
         self.assertEqual(sum(len(row["items"]) for row in combined["sprints"]), 5)
         with self.assertRaises(ValidationError):
             model.get_agile_planning_snapshot(

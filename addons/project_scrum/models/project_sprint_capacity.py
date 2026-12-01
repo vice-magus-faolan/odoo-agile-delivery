@@ -52,10 +52,11 @@ class ProjectSprint(models.Model):
         )
 
     def _get_capacity_comparisons(self):
-        """Aggregate both units without reading hidden work or materializing Tasks."""
-        self.check_access("read")
-        self.project_id.check_access("read")
-        domain = self._capacity_task_domain()
+        """Compare already-authorized Sprints using only caller-visible Tasks."""
+        tasks = self.env["project.task"]
+        # Native template exclusion resolves ancestry. Share its transaction-local
+        # expansion across both aggregates, never cache it across reads or callers.
+        domain = self._capacity_task_domain().optimize_full(tasks)
         estimated = (
             Domain("agile_uses_story_points", "=", True)
             & Domain("agile_effective_story_points", ">", 0)
@@ -63,7 +64,6 @@ class ProjectSprint(models.Model):
             Domain("agile_uses_story_points", "=", False)
             & Domain("allocated_hours", ">", 0)
         )
-        tasks = self.env["project.task"]
         known = tasks._read_group(
             domain & estimated,
             ["sprint_id", "agile_uses_story_points"],

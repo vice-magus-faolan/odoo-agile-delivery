@@ -188,7 +188,7 @@
           >
             <summary>Capacity scope and assumptions</summary>
             <p
-            >Capacity uses complete caller-visible assigned load for each Sprint and team, independent of card filters and pages. Includes completed and canceled work; excludes archived and template work. This is allocation, not remaining effort.</p>
+            >Capacity uses complete caller-visible assigned load for each Sprint and team, independent of card filters and pages. Includes Done and Cancelled work; excludes archived and template work. This is allocation, not remaining effort.</p>
             <p
             >Only the selected unit is compared. Other-unit and unestimated work are not covered. Zero or negative task estimates count as unestimated. Open the Sprint to edit its manual assumption, then Refresh.</p>
             <p
@@ -267,7 +267,7 @@
                   Manual assumption:
                   <span
                   t-if="sprint.capacity.unit"
-                  t-esc="sprint.capacity.amount + &apos; &apos; + sprint.capacity.unit"
+                  t-esc="formatCapacity(sprint.capacity.amount, sprint.capacity.unit) + &apos; &apos; + sprint.capacity.unit"
                 />
                   <t t-else="">Not set</t>
                   <span t-if="sprint.capacity.note"> — <t
@@ -281,20 +281,22 @@
                     t-key="load.unit"
                     t-att-data-capacity-unit="load.unit"
                   >
-                    <span t-esc="load.load" /> <t
+                    <span t-esc="formatCapacity(load.load, load.unit)" /> <t
                     t-esc="load.unit === &apos;points&apos; ? &apos;points&apos; : &apos;hours&apos;"
                   /> allocated ·
                     <span t-esc="load.estimated_items" /> estimated items ·
                     <span t-esc="load.unestimated_items" /> unestimated items
                     <t t-if="sprint.capacity.unit === load.unit">
-                      · <span t-esc="load.remaining" /> remaining capacity
+                      · <span
+                    t-esc="formatCapacity(load.remaining, load.unit)"
+                  /> remaining capacity
                       <strong
                     t-if="load.overflow"
                     class="text-danger"
                     role="alert"
-                  > · Over capacity by <span t-esc="load.overflow" /> <t
-                    t-esc="load.unit"
-                  /></strong>
+                  > · Over capacity by <span
+                    t-esc="formatCapacity(load.overflow, load.unit)"
+                  /> <t t-esc="load.unit" /></strong>
                     </t>
                   </li>
                 </ul>

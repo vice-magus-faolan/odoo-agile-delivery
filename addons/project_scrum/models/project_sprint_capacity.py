@@ -5,10 +5,14 @@ import math
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 from odoo.fields import Domain
+from odoo.tools.float_utils import float_round
 
 
 class ProjectSprint(models.Model):
     _inherit = "project.sprint"
+
+    # Compare at the board display precision; retain raw assumptions and totals.
+    _CAPACITY_ROUNDING = {"points": 0.01, "hours": 1 / 60}
 
     capacity_unit = fields.Selection(
         [("points", "Story points"), ("hours", "Hours")],
@@ -38,7 +42,7 @@ class ProjectSprint(models.Model):
                 )
 
     def _capacity_task_domain(self):
-        # Count all currently assigned non-template work, including Done/Canceled.
+        # Count all currently assigned non-template work, including Done/Cancelled.
         # Allocation is not remaining effort; neither card filters nor pages apply.
         return Domain(
             [
@@ -100,12 +104,20 @@ class ProjectSprint(models.Model):
                     {
                         **loads[sprint.id, unit],
                         "remaining": max(
-                            0.0, sprint.capacity_amount - loads[sprint.id, unit]["load"]
+                            0.0,
+                            float_round(
+                                sprint.capacity_amount - loads[sprint.id, unit]["load"],
+                                precision_rounding=self._CAPACITY_ROUNDING[unit],
+                            ),
                         )
                         if sprint.capacity_unit == unit
                         else None,
                         "overflow": max(
-                            0.0, loads[sprint.id, unit]["load"] - sprint.capacity_amount
+                            0.0,
+                            float_round(
+                                loads[sprint.id, unit]["load"] - sprint.capacity_amount,
+                                precision_rounding=self._CAPACITY_ROUNDING[unit],
+                            ),
                         )
                         if sprint.capacity_unit == unit
                         else None,

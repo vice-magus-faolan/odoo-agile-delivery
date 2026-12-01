@@ -40,11 +40,11 @@ registry.category("web_tour.tours").add("agile_capacity_reader", {
     },
     {
       trigger:
-        ".o_agile_planning_board__sprint:contains(Alpha capacity Sprint) [data-capacity-unit=hours]:contains(5 hours allocated):contains(1 unestimated items)",
+        ".o_agile_planning_board__sprint:contains(Alpha capacity Sprint) [data-capacity-unit=hours]:contains(5:00 hours allocated):contains(1 unestimated items)",
     },
     {
       trigger:
-        ".o_agile_planning_board__sprint:contains(Beta capacity Sprint) [data-capacity-unit=hours]:contains(3 hours allocated):contains(5 remaining capacity)",
+        ".o_agile_planning_board__sprint:contains(Beta capacity Sprint) [data-capacity-unit=hours]:contains(3:00 hours allocated):contains(5:00 remaining capacity)",
     },
     {trigger: "#agile-planning-team", run: "selectByLabel Capacity Alpha"},
     {

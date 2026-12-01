@@ -171,6 +171,38 @@ class TestPlanningCapacity(HttpCase):
         self.assertEqual(beta[0]["capacity"]["loads"][1]["load"], 3)
         self.assertEqual(beta[0]["capacity"]["loads"][1]["remaining"], 5)
 
+    def test_public_snapshot_fractional_hours_preserve_raw_load_and_history(self):
+        sprint = self.sprints[1]
+        tasks = self.env["project.task"].search([("sprint_id", "=", sprint.id)])
+        tasks.write({"allocated_hours": 0.1})
+        extra = self.env["project.task"].create(
+            {
+                "name": "Fractional capacity hours",
+                "project_id": self.project.id,
+                "agile_item_type_id": self.hour_type.id,
+                "sprint_id": sprint.id,
+                "allocated_hours": 0.2,
+            }
+        )
+        history = sprint.scope_event_ids.read(load=None)
+        sprint.write({"capacity_amount": 0.3})
+        equal = self._snapshot(team_id=self.teams[1].id)["sprints"][0]["capacity"]
+        self.assertEqual(equal["loads"][1]["overflow"], 0)
+        self.assertEqual(equal["loads"][1]["remaining"], 0)
+        extra.write({"allocated_hours": 0})
+        tasks.write({"allocated_hours": 7 + 20 / 60})
+        sprint.write({"capacity_amount": 8})
+        remaining = self._snapshot(team_id=self.teams[1].id)["sprints"][0]["capacity"]
+        self.assertEqual(remaining["loads"][1]["load"], 7 + 20 / 60)
+        self.assertAlmostEqual(remaining["loads"][1]["remaining"], 40 / 60)
+        self.assertEqual(remaining["loads"][1]["overflow"], 0)
+        sprint.write({"capacity_amount": 7})
+        over = self._snapshot(team_id=self.teams[1].id)["sprints"][0]["capacity"]
+        self.assertAlmostEqual(over["loads"][1]["overflow"], 20 / 60)
+        self.assertEqual(over["loads"][1]["remaining"], 0)
+        self.assertEqual(history, sprint.scope_event_ids.read(load=None))
+        self.assertEqual(tasks.allocated_hours, 7 + 20 / 60)
+
     def test_hidden_work_and_teams_do_not_supply_capacity_totals(self):
         self.env["ir.rule"].create(
             {

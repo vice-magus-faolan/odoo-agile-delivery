@@ -69,7 +69,7 @@ unchanged. Copies omit the assumption. No default is inherited from another Spri
 inferred from historical velocity.
 
 The current-user ORM projection aggregates active assigned non-template tasks across
-that entire Sprint, independently of card filters/pages. Done and Canceled tasks remain
+that entire Sprint, independently of card filters/pages. Done and Cancelled tasks remain
 allocated work. It is not remaining effort or hidden-work disclosure. Point-based types
 use effective story points; hour-based types use Community Project native
 `allocated_hours` (see the pinned Project source in ADR-014). Retained estimates in the
@@ -84,3 +84,8 @@ continues using immutable evidence, not this mutable assumption. Leave/calendars
 per-person allocation and velocity suggestions are deferred; revisit them only with an
 explicit provenance and availability contract. This per-Sprint assumption avoids a
 second planning engine and keeps future maintenance local to Scrum and its optional UI.
+
+Capacity comparisons round only the derived difference: hours to one minute and points
+to 0.01, matching the board display precision. Stored assumptions, Task estimates and
+numeric aggregate loads are unchanged. The board uses native Odoo number formatting for
+points and hours:minutes formatting for durations.

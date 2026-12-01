@@ -85,10 +85,13 @@ to configure it as a Scrum master or Project administrator; ordinary readers can
 view it. See [capacity setup and scope](https://github.com/vice-magus-faolan/odoo-agile-delivery/tree/19.0/addons/project_scrum#set-advisory-capacity).
 
 This summary covers all your visible active assigned non-template work for that Sprint
-and team, including Done and Canceled work. Milestone filters, loaded cards and paging
+and team, including Done and Cancelled work. Milestone filters, loaded cards and paging
 do not narrow it. Other teams remain separate. It shows total allocation, not remaining
 effort, and cannot include hidden work. The existing **Current (filtered)** and
 **Committed for visible assigned work** point figures still follow the card filters.
+
+Hours appear as hours:minutes, matching Task estimates. Remaining and over-capacity
+comparisons use one-minute precision for hours and two decimal places for points.
 
 Only the chosen capacity unit has a remaining-capacity or over-capacity comparison.
 The other unit and work with missing, zero or negative estimates are shown separately;

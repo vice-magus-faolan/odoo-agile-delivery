@@ -67,7 +67,7 @@ test("project_agile_ui capacity distinguishes unset and zero and never compares 
     /8 points allocated.*1 unestimated items/
   );
   expect("[data-capacity-unit=hours]").toHaveText(
-    /5 hours allocated.*2 unestimated items/
+    /5:00 hours allocated.*2 unestimated items/
   );
   unit = "points";
   await contains(".o_agile_planning_board__refresh").click();
@@ -82,9 +82,88 @@ test("project_agile_ui capacity distinguishes unset and zero and never compares 
   amount = 8;
   await board.load();
   await animationFrame();
-  expect("[data-capacity-unit=hours]").toHaveText(/3 remaining capacity/);
+  expect("[data-capacity-unit=hours]").toHaveText(/3:00 remaining capacity/);
   expect("[data-capacity-unit=points]").not.toHaveText(
     /remaining capacity|Over capacity/
   );
   expect(".o_agile_planning_board__capacity-assumption").toHaveText(/Manual workshop/);
+});
+
+test("project_agile_ui renders fractional capacity amounts as native numbers and durations", async () => {
+  const capacity = {
+    unit: "hours",
+    amount: 8,
+    loads: [
+      {
+        unit: "hours",
+        load: 7 + 20 / 60,
+        remaining: 40 / 60,
+        overflow: 0,
+        estimated_items: 1,
+        unestimated_items: 0,
+      },
+    ],
+  };
+  mockService("orm", {
+    call: async () => ({
+      project: {id: 42, name: "Fractional capacity"},
+      teams: [],
+      sprints: [
+        {id: 7, name: "Fractional Sprint", state: "active", items: [], capacity},
+      ],
+      backlog: {items: [], next_cursor: false},
+    }),
+  });
+  mockService("action", {doAction: () => undefined});
+  const board = await mountWithCleanup(AgilePlanningBoard, {
+    props: {action: {context: {project_id: 42}}},
+  });
+  expect(".o_agile_planning_board__capacity-assumption").toHaveText(/8:00 hours/);
+  expect("[data-capacity-unit=hours]").toHaveText(
+    /7:20 hours allocated.*0:40 remaining capacity/
+  );
+  expect(".o_agile_planning_board__capacity [role=alert]").toHaveCount(0);
+  capacity.amount = 7;
+  capacity.loads[0].remaining = 0;
+  capacity.loads[0].overflow = 20 / 60;
+  await board.load();
+  await animationFrame();
+  expect(".o_agile_planning_board__capacity-assumption").toHaveText(/7:00 hours/);
+  expect("[role=alert]").toHaveText(/Over capacity by 0:20 hours/);
+  capacity.amount = 0.3;
+  capacity.loads[0] = {
+    unit: "hours",
+    load: 0.1 + 0.2,
+    remaining: 0,
+    overflow: 0,
+    estimated_items: 2,
+    unestimated_items: 0,
+  };
+  await board.load();
+  await animationFrame();
+  expect(".o_agile_planning_board__capacity-assumption").toHaveText(/0:18 hours/);
+  expect("[data-capacity-unit=hours]").toHaveText(
+    /0:18 hours allocated.*0:00 remaining capacity/
+  );
+  expect(".o_agile_planning_board__capacity [role=alert]").toHaveCount(0);
+  capacity.unit = "points";
+  capacity.amount = 0.5;
+  capacity.loads[0] = {
+    ...capacity.loads[0],
+    unit: "points",
+    remaining: 0.2,
+    overflow: 0,
+  };
+  await board.load();
+  await animationFrame();
+  expect(".o_agile_planning_board__capacity-assumption").toHaveText(/0.5 points/);
+  expect("[data-capacity-unit=points]").toHaveText(
+    /0.3 points allocated.*0.2 remaining capacity/
+  );
+  capacity.amount = 0;
+  capacity.loads[0].remaining = 0;
+  capacity.loads[0].overflow = 0.1 + 0.2;
+  await board.load();
+  await animationFrame();
+  expect("[role=alert]").toHaveText(/Over capacity by 0.3 points/);
 });

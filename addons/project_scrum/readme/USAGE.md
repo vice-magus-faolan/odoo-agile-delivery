@@ -44,7 +44,7 @@ types contribute only native **Allocated Time** in hours. Estimates are not conv
 Zero or negative task estimates are counted as unestimated, not as free capacity.
 
 The full caller-visible allocation includes all active assigned non-template tasks,
-including Done and Canceled work, across every card page and milestone. It is total
+including Done and Cancelled work, across every card page and milestone. It is total
 allocation, not remaining effort. Archived work is excluded. Hidden work supplies no
 privileged total, so these comparisons do not certify the whole team availability.
 

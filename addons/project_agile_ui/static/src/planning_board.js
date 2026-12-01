@@ -6,6 +6,7 @@ import {_t} from "@web/core/l10n/translation";
 import {registry} from "@web/core/registry";
 import {useService} from "@web/core/utils/hooks";
 import {standardActionServiceProps} from "@web/webclient/actions/action_service";
+import {formatFloat, formatFloatTime} from "@web/views/fields/formatters";
 import {Many2XAutocomplete} from "@web/views/fields/relational_utils";
 import {
   Component,
@@ -584,6 +585,12 @@ export class AgilePlanningBoard extends Component {
     this.state.assignmentTargets = {};
     this.endDrag();
     return this.load(false, cursors);
+  }
+
+  formatCapacity(value, unit) {
+    return unit === "hours"
+      ? formatFloatTime(value)
+      : formatFloat(value, {digits: [false, 2], trailingZeros: false});
   }
 
   openSprint(sprint) {

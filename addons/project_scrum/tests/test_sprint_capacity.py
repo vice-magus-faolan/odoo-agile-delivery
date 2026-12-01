@@ -107,6 +107,27 @@ class TestSprintCapacity(TransactionCase):
         self.sprint.write({"capacity_unit": False})
         self.assertFalse(self._comparison()["unit"])
 
+    def test_fractional_hours_compare_at_minute_precision_without_changing_inputs(self):
+        self.hour_task.write({"allocated_hours": 0.1})
+        self._task("Fractional hours", self.hour_type, allocated_hours=0.2)
+        self.sprint.write({"capacity_unit": "hours", "capacity_amount": 0.3})
+        equal = self._comparison()["loads"][1]
+        self.assertEqual(equal["overflow"], 0)
+        self.assertEqual(equal["remaining"], 0)
+        self.assertEqual(self.hour_task.allocated_hours, 0.1)
+        self.assertEqual(self.sprint.capacity_amount, 0.3)
+        self.sprint.write({"capacity_amount": 0.8})
+        remaining = self._comparison()["loads"][1]
+        self.assertEqual(remaining["remaining"], 0.5)
+        self.assertEqual(remaining["overflow"], 0)
+        self.sprint.write({"capacity_amount": 0.05})
+        over = self._comparison()["loads"][1]
+        self.assertEqual(over["remaining"], 0)
+        self.assertEqual(over["overflow"], 0.25)
+        self.assertEqual(over["load"], equal["load"])
+        self.assertEqual(self._comparison()["loads"][0]["load"], 3)
+        self.assertIsNone(self._comparison()["loads"][0]["overflow"])
+
     def test_capacity_edits_and_post_start_estimates_preserve_original_history(self):
         self.sprint.action_start()
         events = self.sprint.scope_event_ids
@@ -143,7 +164,7 @@ class TestSprintCapacity(TransactionCase):
         self.assertEqual(new_events.story_points, 5)
         self.assertEqual(self.sprint.committed_task_ids.ids, committed)
 
-    def test_caller_visible_allocation_includes_done_and_canceled_not_archives(self):
+    def test_caller_visible_allocation_includes_done_and_cancelled_not_archives(self):
         self.point_task.write({"state": "1_done"})
         self.hour_task.write({"state": "1_canceled"})
         self.assertEqual(self._comparison()["loads"][0]["load"], 3)

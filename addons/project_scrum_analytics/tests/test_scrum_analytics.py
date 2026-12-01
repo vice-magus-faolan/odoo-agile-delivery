@@ -64,6 +64,24 @@ class TestScrumAnalytics(TransactionCase):
         )
         self.assertEqual(report["velocity"], 0.0)
 
+    def test_capacity_assumptions_do_not_change_historical_report(self):
+        sprint = self._create_sprint([Command.set(self.task.ids)])
+        sprint.action_start()
+        analytics = self.env["project.scrum.analytics"]
+        original = analytics.get_report(sprint.id)
+        for values in (
+            {"capacity_unit": "points", "capacity_amount": 0},
+            {"capacity_unit": "hours", "capacity_amount": 8},
+            {"capacity_unit": False, "capacity_note": "Manual workshop"},
+        ):
+            sprint.write(values)
+            self.assertEqual(analytics.get_report(sprint.id), original)
+        self.task.write({"agile_story_points": 8})
+        updated = analytics.get_report(sprint.id)
+        self.assertEqual(updated["commitment_completion"]["commitment"], 5)
+        self.assertEqual(updated["scope_change"]["final"], 8)
+        self.assertEqual(original["timeline"], updated["timeline"][:1])
+
     def test_done_task_at_sprint_start_is_completed_commitment(self):
         self.task.write({"state": "1_done"})
         sprint = self._create_sprint([Command.set(self.task.ids)])

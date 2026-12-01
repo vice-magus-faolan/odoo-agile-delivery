@@ -68,10 +68,13 @@ Reads use batched current-user ORM queries and grouped sums rather than per-card
 queries. Fetch the fields consumed by card and version serialization together, including
 Task team and Sprint identity and write timestamps, instead of implicit full-record
 reads. Keep the native payload/query-budget regressions, including increased team/card
-counts with empty ORM caches; representative snapshots remain bounded to ten SQL queries
-on initial pages, plus at most one anchor lookup for each active new continuation (up to
-thirteen queries with all three cursors), not a full-render or deployment latency SLA.
-Initial budgets are preserved: counts share the existing points aggregation, and
+counts with empty ORM caches; representative snapshots remain bounded to thirteen SQL
+queries on initial pages, plus at most one anchor lookup for each active new
+continuation (up to sixteen queries with all three cursors), not a full-render or
+deployment latency SLA. Two grouped queries and one native template-domain expansion
+provide whole-Sprint capacity allocation and unestimated counts without changing the
+filtered points contract. The template predicate is expanded once within each read, not
+separately for each aggregate. Counts still share the existing points aggregation;
 continuation lookups validate current scope without per-card queries. Native Sprint and
 planning-scoped backlog lists remain read/navigation fallbacks with the same
 permissions.
@@ -187,9 +190,10 @@ stage validation. The action clears old cards during every request, discards lat
 responses/navigation after filter changes or unmount, and exposes safe errors,
 First/Next controls, semantic headers, ordinary focusable buttons and a labeled scroll
 region. The existing planning snapshot/query budgets are unchanged; the separate matrix
-adds bounded ancestry reads, not an extension to that snapshot's ten-query contract.
-Native ORM/window/permission regressions, Hoot rendering/stale-request coverage and a
-real non-admin browser tour cover this boundary through normal addon discovery.
+adds bounded ancestry reads, not an extension to that snapshot's thirteen-query
+contract. Native ORM/window/permission regressions, Hoot rendering/stale-request
+coverage and a real non-admin browser tour cover this boundary through normal addon
+discovery.
 
 ## Verification and consequences
 
@@ -297,3 +301,22 @@ Native Project milestone navigation remains available.
 No persistence, new scheduling state, global frontend patch or third-party framework is
 added. Revisit the renderer only if an approved requirement needs interactive scheduling
 or complete cross-page grouping; do not infer either from this projection.
+
+## Advisory Sprint capacity comparison
+
+The snapshot includes the Scrum-owned manual assumption and both unit-specific load rows
+for each displayed Sprint. Its existing caller-bound Sprint query additionally binds
+team visibility through a caller Task-independent team subquery; a team filter cannot
+grant access to a hidden team. All sums and unestimated counts use caller-bound Task
+ORM, never sudo or loaded-card identities. They span the full active non-template
+assigned scope, including Done/Canceled, without the optional milestone predicate. Thus
+the comparison remains stable across card filters/pages while the existing current and
+committed point figures intentionally remain filtered. Sprint paging only selects which
+independent comparisons are shown; it never combines teams or Sprints.
+
+The board labels complete caller-visible allocation, manual provenance, the chosen unit,
+remaining capacity, overflow and unestimated work. Only the chosen unit is compared;
+other-unit and unestimated work remain explicitly uncovered. Native Sprint forms own
+editing; Refresh reads current assumptions and work. No automatic planning, Task writes
+or historical analytics formulas are added. See ADR-004 for the capacity domain and
+[the Scrum guide](../../addons/project_scrum/README.rst) for configuration.

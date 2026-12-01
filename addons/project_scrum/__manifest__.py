@@ -1,7 +1,7 @@
 {
     "name": "Scrum Project Foundation",
     "summary": "Sprint lifecycle and historical scope foundations for Agile Project",
-    "version": "19.0.1.3.1",
+    "version": "19.0.1.4.0",
     "author": "McCann Hub",
     "maintainer": "jabez007",
     "website": "https://github.com/vice-magus-faolan/odoo-agile-delivery",

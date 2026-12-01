@@ -28,6 +28,32 @@ unscheduled work, including unschedulable item types and tasks without an item t
 The Sprint button and Sprint Planning board show only Sprint-eligible work.
 Done, Canceled, archived and template tasks stay out of both backlog queues.
 
+## Set advisory capacity
+
+As a Scrum master or Project administrator, open the Sprint and find **Advisory team
+capacity**. Choose **Capacity Unit**, enter **Capacity Amount** and record the manual
+assumption or source in **Capacity Note**. The amount belongs to this Sprint and its
+Agile team, not every team in the Project. Leave the unit empty for no assumption;
+selecting a unit with an amount of zero means zero capacity. Clearing the unit disables
+the comparison even if an earlier amount is retained. Negative or non-finite capacity
+is refused. Copies start without a capacity assumption.
+
+The optional Sprint Planning board compares this assumption with current assigned work
+in the same unit. Story-point item types contribute only effective points; hour-based
+types contribute only native **Allocated Time** in hours. Estimates are not converted.
+Zero or negative task estimates are counted as unestimated, not as free capacity.
+
+The full caller-visible allocation includes all active assigned non-template tasks,
+including Done and Cancelled work, across every card page and milestone. It is total
+allocation, not remaining effort. Archived work is excluded. Hidden work supplies no
+privileged total, so these comparisons do not certify the whole team availability.
+
+Capacity is advisory. Editing it in a Draft or Active Sprint does not move work, change
+estimates or rewrite commitment, scope history or historical metrics. Closed Sprints
+retain their existing immutability. Leave and calendar integration, per-person
+allocation and velocity-based suggestions are deferred. The manual assumption is not a
+delivery promise and needs no HR, timesheet or resource-planning addon.
+
 ## Start and work
 
 Open Project **Tasks > Active Sprint** for current work grouped by stage.

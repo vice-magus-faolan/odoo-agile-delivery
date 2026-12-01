@@ -109,6 +109,26 @@
               <field name="company_id" groups="base.group_multi_company" />
             </group>
           </group>
+          <group string="Advisory team capacity">
+            <field
+              name="capacity_unit"
+              readonly="state == &apos;closed&apos;"
+              placeholder="Not set"
+            />
+            <field
+              name="capacity_amount"
+              invisible="not capacity_unit"
+              readonly="state == &apos;closed&apos;"
+            />
+            <field
+              name="capacity_note"
+              readonly="state == &apos;closed&apos;"
+              placeholder="Manual assumption and source"
+            />
+            <p
+              colspan="2"
+            >A manual assumption for this Sprint and team, not a delivery promise. No automatic leave, calendar, per-person or velocity calculation.</p>
+          </group>
           <notebook>
             <page string="Sprint Backlog">
               <field name="project_allow_milestones" invisible="1" />

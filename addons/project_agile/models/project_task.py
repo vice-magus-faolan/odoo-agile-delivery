@@ -292,11 +292,9 @@ class ProjectTask(models.Model):
         )
         tasks.check_access("write")
         tasks.project_id.check_access("read")
-        for task in tasks:
-            # Write the key below our own write, which refuses key changes.
-            super(ProjectTask, task).write(
-                {"agile_key": task.project_id._next_agile_task_key()}
-            )
+        for self in tasks:
+            # Bind parent dispatch to this task, below our immutable-key guard.
+            super().write({"agile_key": self.project_id._next_agile_task_key()})
         return tasks
 
     def write(self, values):
@@ -325,6 +323,7 @@ class ProjectTask(models.Model):
                     and not task.agile_key
                     and not task.has_template_ancestor
                 )
+        all_tasks = self
         if moving:
             defaults = dict(values)
             self._prepare_agile_task_values(project, defaults)
@@ -337,8 +336,13 @@ class ProjectTask(models.Model):
             for item_type_id, tasks in groups.items():
                 prepared = dict(values, agile_item_type_id=item_type_id)
                 self._prepare_agile_task_values(project, prepared)
-                super(ProjectTask, tasks).write(prepared)
-        result = super(ProjectTask, self - moving).write(values)
+                # Bind only the parent write to this prepared subset.
+                self = tasks
+                super().write(prepared)
+                self = all_tasks
+        self = all_tasks - moving
+        result = super().write(values)
+        self = all_tasks
         restoring_from_template = values.get("is_template", True) is False
         if moving or restoring_from_template:
             # Native parent changes recompute descendant eligibility without write().

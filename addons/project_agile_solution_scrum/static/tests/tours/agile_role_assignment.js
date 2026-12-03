@@ -23,6 +23,14 @@ function choosePrivilege(label, choice) {
       trigger: `.o-dropdown--menu .dropdown-item:contains("${choice}")`,
       run: "click",
     },
+    {
+      // Wait until the field shows the chosen privilege before the next choice or Save.
+      // This does not wait for the user onchange.
+      content: `${label}: wait for the selected ${choice} privilege`,
+      trigger:
+        `.o_field_widget[name=group_ids] .o_wrap_label:has(label:contains("${label}"))` +
+        ` + .o_wrap_input input.o_select_menu_toggler:value("${choice}")`,
+    },
   ];
 }
 

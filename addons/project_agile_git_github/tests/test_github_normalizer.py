@@ -247,7 +247,7 @@ class TestGitHubDeliveryNormalization(TransactionCase):
                 delivery = self._delivery(event_type, payload, "context-" + event_type)
                 claimed = (
                     self.env["project.git.delivery"]
-                    .with_context(context)
+                    .with_context(**context)
                     ._claim_github_delivery()
                 )
                 self.assertEqual(claimed, delivery)

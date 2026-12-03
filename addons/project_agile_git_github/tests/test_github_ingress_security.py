@@ -91,7 +91,7 @@ class TestGitHubIngressSecurity(TransactionCase):
             "default_received_at": "2000-01-01 00:00:00",
         }
         model = (
-            self.env["project.git.delivery"].with_user(manager).with_context(context)
+            self.env["project.git.delivery"].with_user(manager).with_context(**context)
         )
         self.assertFalse(model.env.su)
 

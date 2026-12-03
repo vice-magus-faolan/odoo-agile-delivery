@@ -589,9 +589,8 @@ class ProjectGitAssociationAudit(models.Model):
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Git association audit facts are immutable."))
 
-    # Audit evidence must not be deleted, including through RPC.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_immutable_audit(self):
         raise ValidationError(_("Git association audit facts are immutable."))
 
 
@@ -684,7 +683,6 @@ class ProjectGitTaskAssociation(models.Model):
             raise ValidationError(_("An Agile key association is immutable."))
         return super().write(values)
 
-    # Association identity is retained evidence; super would delete it.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_immutable_association(self):
         raise ValidationError(_("An Agile key association is immutable."))

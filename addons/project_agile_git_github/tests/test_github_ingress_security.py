@@ -73,6 +73,45 @@ class TestGitHubIngressSecurity(TransactionCase):
             1,
         )
 
+    def test_authenticated_recorder_discards_defaults_and_preserves_caller_context(
+        self,
+    ):
+        manager = mail_new_test_user(
+            self.env, "Context ingress manager", groups="project.group_project_manager"
+        )
+        context = {
+            "allowed_company_ids": manager.company_ids.ids,
+            "lang": "en_US",
+            "tz": "America/Chicago",
+            "git_delivery_lease": "caller-lease",
+            "default_repository_id": 999999,
+            "default_state": "processed",
+            "default_attempt_count": 99,
+            "default_lease_token": "forged-lease",
+            "default_received_at": "2000-01-01 00:00:00",
+        }
+        model = (
+            self.env["project.git.delivery"].with_user(manager).with_context(context)
+        )
+        self.assertFalse(model.env.su)
+
+        delivery, created = model._record_authenticated_github_delivery(
+            **self._delivery_values()
+        )
+
+        self.assertTrue(created)
+        self.assertEqual(delivery.repository_id, self.repository)
+        self.assertEqual((delivery.state, delivery.attempt_count), ("queued", 0))
+        self.assertFalse(delivery.lease_token)
+        self.assertNotEqual(str(delivery.received_at), context["default_received_at"])
+        for key, value in context.items():
+            with self.subTest(context_key=key):
+                if key.startswith("default_"):
+                    self.assertNotIn(key, delivery.env.context)
+                else:
+                    self.assertEqual(delivery.env.context[key], value)
+        self.assertEqual(model.env.context["default_attempt_count"], 99)
+
     def test_failed_persistence_rolls_back_without_masking_the_failure(self):
         invalid_values = {**self._delivery_values(), "repository_id": 999999}
 

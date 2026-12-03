@@ -10,6 +10,7 @@ from psycopg2.errors import SerializationFailure
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
 from .github_keys import (
     MAX_PROVIDER_COMMITS,
@@ -536,7 +537,11 @@ class ProjectGitDelivery(models.Model):
     def _upsert_branch(self, provider_branch_id, name, head_sha, source_updated_at):
         """Upsert a branch only when source ordering permits a state replacement."""
 
-        branch_model = self.env["project.git.branch"].sudo()
+        branch_model = (
+            self.env["project.git.branch"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         branch = branch_model.search(
             [
                 ("repository_id", "=", self.repository_id.id),
@@ -571,7 +576,11 @@ class ProjectGitDelivery(models.Model):
         """
 
         sha = _text(commit_data.get("id"), 128)
-        commit_model = self.env["project.git.commit"].sudo()
+        commit_model = (
+            self.env["project.git.commit"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         commit = commit_model.search(
             [("repository_id", "=", self.repository_id.id), ("sha", "=", sha)], limit=1
         )
@@ -599,7 +608,11 @@ class ProjectGitDelivery(models.Model):
         regress it.
         """
 
-        model = self.env["project.git.pull.request"].sudo()
+        model = (
+            self.env["project.git.pull.request"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         record = model.search(
             [
                 ("repository_id", "=", self.repository_id.id),
@@ -621,7 +634,11 @@ class ProjectGitDelivery(models.Model):
     def _upsert_check(self, values):
         """Upsert a check only when the event timestamp makes the replacement safe."""
 
-        model = self.env["project.git.check"].sudo()
+        model = (
+            self.env["project.git.check"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         record = model.search(
             [
                 ("repository_id", "=", self.repository_id.id),
@@ -757,7 +774,11 @@ class ProjectGitDelivery(models.Model):
                 "archived_task",
             )
             return
-        association_model = self.env["project.git.task.association"].sudo()
+        association_model = (
+            self.env["project.git.task.association"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         association_domain = [
             ("repository_id", "=", self.repository_id.id),
             ("company_id", "=", self.repository_id.company_id.id),
@@ -830,7 +851,11 @@ class ProjectGitDelivery(models.Model):
         task writes.
         """
 
-        audit_model = self.env["project.git.association.audit"].sudo()
+        audit_model = (
+            self.env["project.git.association.audit"]
+            .sudo()
+            .with_context(clean_context(self.env.context))
+        )
         existing = audit_model.search(
             [
                 ("delivery_id", "=", self.id),

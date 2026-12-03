@@ -1,6 +1,7 @@
 """Runtime coverage for native leased GitHub fact normalization."""
 
 import json
+from contextlib import ExitStack
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -193,6 +194,96 @@ class TestGitHubDeliveryNormalization(TransactionCase):
             repository.unlink()
             environment["project.project"].browse(project_id).unlink()
             cursor.commit()
+
+    def test_normalizer_cleans_creation_defaults_without_losing_lease_context(self):
+        context = {
+            "allowed_company_ids": self.env.companies.ids,
+            "lang": "en_US",
+            "tz": "America/Chicago",
+            "default_repository_id": 999999,
+            "default_task_id": self.second_task.id,
+            "default_agile_key": self.second_task.agile_key,
+            "default_matched_at": "2000-01-01 00:00:00",
+            "default_observed_at": "2000-01-01 00:00:00",
+        }
+        model_names = (
+            "project.git.branch",
+            "project.git.commit",
+            "project.git.pull.request",
+            "project.git.check",
+            "project.git.task.association",
+            "project.git.association.audit",
+        )
+        original_creates = {name: type(self.env[name]).create for name in model_names}
+        observed = {name: [] for name in model_names}
+        seen = set()
+
+        def observe_create(model, values):
+            # Observe the real ORM boundary; never replace persistence or validation.
+            creation_context = dict(model.env.context)
+            self.assertFalse(
+                any(key.startswith("default_") for key in creation_context)
+            )
+            for key in ("allowed_company_ids", "lang", "tz"):
+                self.assertEqual(creation_context[key], context[key])
+            observed[model._name].append(creation_context)
+            seen.add(model._name)
+            return original_creates[model._name](model, values)
+
+        events = (
+            (
+                "push",
+                self._push("x" * 40, "2026-01-02T03:04:05Z", "NRM-1"),
+            ),
+            ("pull_request", self._pull_request("NRM-1", "2026-01-02T03:04:05Z")),
+            ("check_run", self._check_run("NRM-1", {})),
+        )
+        with ExitStack() as stack:
+            for name in model_names:
+                stack.enter_context(
+                    patch.object(type(self.env[name]), "create", observe_create)
+                )
+            for event_type, payload in events:
+                delivery = self._delivery(event_type, payload, "context-" + event_type)
+                claimed = (
+                    self.env["project.git.delivery"]
+                    .with_context(context)
+                    ._claim_github_delivery()
+                )
+                self.assertEqual(claimed, delivery)
+                lease = claimed.lease_token
+                self.assertTrue(lease)
+                claimed._settle_github_delivery()
+                self.assertEqual(
+                    (delivery.state, delivery.attempt_count), ("processed", 1)
+                )
+                for name in model_names:
+                    for creation_context in observed[name]:
+                        self.assertEqual(creation_context["git_delivery_lease"], lease)
+                    observed[name].clear()
+                self.assertFalse(delivery.lease_token)
+
+        self.assertEqual(seen, set(model_names))
+        for name in model_names:
+            records = self.env[name].search(
+                [("repository_id", "=", self.repository.id)]
+            )
+            self.assertTrue(records, name)
+            if name == "project.git.task.association":
+                self.assertEqual(records.task_id, self.first_task)
+                self.assertEqual(
+                    set(records.mapped("agile_key")), {self.first_task.agile_key}
+                )
+                self.assertNotIn(
+                    context["default_matched_at"],
+                    records.mapped(lambda record: str(record.matched_at)),
+                )
+            elif name == "project.git.association.audit":
+                self.assertEqual(records.task_id, self.first_task)
+                self.assertNotIn(
+                    context["default_observed_at"],
+                    records.mapped(lambda record: str(record.observed_at)),
+                )
 
     def test_push_creates_facts_and_exact_key_associations_without_task_mutation(self):
         before = self.first_task.read(["stage_id", "message_partner_ids"])[0]

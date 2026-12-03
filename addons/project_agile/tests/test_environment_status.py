@@ -139,6 +139,37 @@ class TestEnvironmentStatus(TransactionCase):
             tasks.search([("agile_pending_environment_id", "in", foreign_prod.ids)]),
         )
 
+    def test_status_tracking_survives_caller_suppression(self):
+        lines = self.tasks[0].agile_environment_status_ids
+        selected = lines[:2]
+        untouched = lines - selected
+        self.env.flush_all()
+        self.env.cr.flush()
+        before = selected.sudo().message_ids
+        snapshot = untouched.read(["status", "actor_id", "changed_at"])
+        caller = selected.with_user(self.member).with_context(
+            tracking_disable=True,
+            mail_notrack=True,
+            allowed_company_ids=[self.env.company.id],
+            lang="en_US",
+        )
+        caller.write({"status": "done"})
+        self.env.flush_all()
+        self.env.cr.flush()
+        tracking = (selected.sudo().message_ids - before).tracking_value_ids
+        status_tracking = tracking.filtered(
+            lambda value: value.field_id.name == "status"
+        )
+        self.assertEqual(len(status_tracking), len(selected))
+        self.assertEqual(set(status_tracking.mapped("old_value_char")), {"To do"})
+        self.assertEqual(set(status_tracking.mapped("new_value_char")), {"Done"})
+        self.assertEqual(selected.actor_id, self.member)
+        self.assertEqual(selected.write_uid, self.member)
+        self.assertEqual(set(selected.mapped("status")), {"done"})
+        self.assertEqual(untouched.read(["status", "actor_id", "changed_at"]), snapshot)
+        self.assertTrue(caller.env.context["tracking_disable"])
+        self.assertTrue(caller.env.context["mail_notrack"])
+
     def test_add_archive_reactivate_and_type_history(self):
         task = self.tasks[0]
         closed = task.copy({"name": "Finished", "state": "1_done"}) | task.copy(

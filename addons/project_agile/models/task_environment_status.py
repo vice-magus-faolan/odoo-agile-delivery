@@ -154,10 +154,8 @@ class ProjectTaskEnvironmentStatus(models.Model):
                 values, actor_id=self.env.uid, changed_at=fields.Datetime.now()
             )
         # Native tracking supplies history without a second event subsystem.
-        return super(
-            ProjectTaskEnvironmentStatus,
-            self.with_context(tracking_disable=False, mail_notrack=False),
-        ).write(values)
+        self = self.with_context(tracking_disable=False, mail_notrack=False)
+        return super().write(values)
 
     @api.ondelete(at_uninstall=False)
     def _unlink_except_history(self):

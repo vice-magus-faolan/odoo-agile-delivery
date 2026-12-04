@@ -154,6 +154,15 @@ decisions and never cause task, Sprint, follower, message, or stage writes. No t
 names, database IDs, payload project/company fields, context, or heuristic match is
 authority.
 
+Ordinary callers cannot create Git facts, deliveries, associations or audit records: the
+model ACLs deny creation. The authenticated ingress and private normalizer persist them
+with narrowly scoped `sudo().create()` calls through the ordinary ORM override chain.
+These creation boundaries use native `clean_context` to remove `default_*` inputs while
+retaining non-default caller context, including company, language and processing lease.
+Association identity and audit decisions reject ordinary and trusted mutations. Their
+native `ondelete(at_uninstall=False)` guards prevent normal deletion, including under
+`sudo()`, but permit module uninstall to remove the owning history tables.
+
 Facts and audit records remain repository, project, and company scoped through ORM
 validation, ACLs, multi-company rules, and Project visibility. Reprocess is a Project
 Manager-only server-side action for a terminal GitHub delivery; it requeues the existing

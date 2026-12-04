@@ -8,6 +8,7 @@ from functools import partial
 from psycopg2 import IntegrityError
 
 from odoo import api, fields, models
+from odoo.tools import clean_context
 
 from .github_keys import (
     MAX_PROVIDER_COMMITS,
@@ -219,6 +220,9 @@ class ProjectGitDelivery(models.Model):
         valid but non-retainable excerpt is terminal so the worker cannot retry
         indefinitely after its required processing input could not be retained.
         """
+
+        # Authenticated values, not ambient defaults, define ledger identity/state.
+        self = self.with_context(clean_context(self.env.context))
 
         def result(delivery, created, exact_replay):
             if return_replay_status:

@@ -1210,8 +1210,10 @@ class TestGitPolicyRules(TransactionCase):
         for record in (activation, self.revision):
             with self.assertRaises(ValidationError):
                 record.write({"execution_user_id": self.author.id})
+            with self.assertRaises(AccessError):
+                record.with_user(self.approver).unlink()
             with self.assertRaises(ValidationError):
-                record.unlink()
+                record.sudo().unlink()
 
     def test_executor_uid_one_portal_inactive_and_foreign_company_denied(self):
         portal = mail_new_test_user(

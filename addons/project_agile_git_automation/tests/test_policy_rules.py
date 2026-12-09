@@ -1530,7 +1530,9 @@ class TestGitPolicyRules(TransactionCase):
             self.revision.sudo().unlink()
         for model in ("project.git.policy.activation", "project.git.policy.revocation"):
             with self.assertRaises(AccessError):
-                self.env[model].sudo().create({})
+                self.env[model].with_user(self.approver).with_context(
+                    policy_trusted=True
+                ).create({})
 
     def test_company_membership_revocation_and_restoration_are_terminal(self):
         other_company = self.env["res.company"].create(

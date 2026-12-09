@@ -255,7 +255,7 @@ class TestGitPolicyEvaluation(TransactionCase):
             "project.git.policy.observation",
             "project.git.policy.evaluation",
         ):
-            for user in (self.author, self.executor, self.env.user):
+            for user in (self.author, self.executor, self.approver):
                 with (
                     self.subTest(model=model, user=user.id),
                     self.assertRaises(AccessError),

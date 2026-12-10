@@ -3,7 +3,7 @@
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
-from .policy_authority import clean_context, exact_name, reject_keys
+from .policy_authority import exact_name, policy_company_context, reject_keys
 
 
 class ProjectGitPolicyRequiredCheck(models.Model):
@@ -49,7 +49,7 @@ class ProjectGitPolicyRequiredCheck(models.Model):
         records = super(
             # Remove forged defaults from this revision-bound creation.
             ProjectGitPolicyRequiredCheck,
-            self.with_context(clean_context(self.env)),  # pylint: disable=context-overridden
+            self.with_context(policy_company_context(self.env)),  # pylint: disable=context-overridden
         ).create(vals_list)
         records.revision_id._check_selectors()
         records.revision_id.rule_id._revoke("revision_changed")

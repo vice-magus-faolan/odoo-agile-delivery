@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
 from .policy_evidence import MAX_BATCH, REASONS
 
@@ -108,26 +109,12 @@ class ProjectGitPolicyAttempt(models.Model):
         "This approval/PR/Task candidate is already retained.",
     )
 
-    @api.model_create_multi
-    # Public creation cannot manufacture scheduler authority.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Only the bounded private scheduler can create an attempt.")
-        )
-
-    # Public mutation cannot widen the immutable candidate.
-    def write(self, values):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Scheduling state is private; retry cannot widen an attempt.")
-        )
-
-    # Attempts are retained audit history; deletion is always rejected.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
-        raise ValidationError(_("Attempt history is retained."))
-
-    def _set_schedule(self, values):
-        """Only fixed scheduling fields; immutable candidate fields never change."""
+    def write(self, values):
+        """Only trusted schedule updates may write, never candidate identity."""
+        if not self.env.su:
+            raise AccessError(
+                _("Scheduling state is private; retry cannot widen an attempt.")
+            )
         allowed = {
             "state",
             "reason",
@@ -140,11 +127,15 @@ class ProjectGitPolicyAttempt(models.Model):
             raise ValidationError(
                 _("Scheduling updates cannot alter candidate identity.")
             )
-        # No caller context defaults may reach private scheduling writes.
-        # pylint: disable-next=context-overridden
-        return super(ProjectGitPolicyAttempt, self.sudo().with_context({})).write(
-            values
-        )
+        return super().write(values)
+
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_attempt(self):
+        raise ValidationError(_("Attempt history is retained."))
+
+    def _set_schedule(self, values):
+        """Persist the trusted scheduler or operator action decision."""
+        return self.sudo().with_context(clean_context(self.env.context)).write(values)
 
     @api.model
     def _enqueue(self, activation, pr, task, observation, result):
@@ -161,9 +152,8 @@ class ProjectGitPolicyAttempt(models.Model):
         state = {"matched": "queued", "waiting": "waiting", "conflicted": "rejected"}[
             result[0]
         ]
-        # Persist only the revalidated, server-derived candidate.
-        # pylint: disable-next=context-overridden
-        attempt = super(ProjectGitPolicyAttempt, self.sudo().with_context({})).create(
+        scheduler = self.sudo().with_context(clean_context(self.env.context))
+        attempt = scheduler.create(
             {
                 "activation_id": activation.id,
                 "repository_id": pr.repository_id.id,
@@ -210,8 +200,7 @@ class ProjectGitPolicyAttempt(models.Model):
     def _claim_attempt(self):
         """Claim only bounded eligible work; a lease is not execution authority."""
         now = fields.Datetime.now()
-        # Claiming must discard caller defaults rather than merge them.
-        service = self.sudo().with_context({})  # pylint: disable=context-overridden
+        service = self.sudo().with_context(clean_context(self.env.context))
         candidates = service.search(
             [
                 "|",
@@ -288,18 +277,12 @@ class ProjectGitPolicyAttemptEvent(models.Model):
         "This scheduling event is already retained.",
     )
 
-    @api.model_create_multi
-    # Only settled private processing may append scheduling evidence.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(_("Only settled attempt processing appends audit events."))
-
     # Event history is append-only; super would permit mutation.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Scheduling events are immutable."))
 
-    # Scheduling evidence remains retained even after settlement.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_event(self):
         raise ValidationError(_("Scheduling events are retained."))
 
     @api.model
@@ -311,11 +294,10 @@ class ProjectGitPolicyAttemptEvent(models.Model):
             ("attempt_count", "=", attempt.attempt_count),
         ]
         existing = self.sudo().search(domain, limit=1)
-        return existing or super(
-            # Audit values are server-derived; caller defaults must not merge.
-            ProjectGitPolicyAttemptEvent,
-            self.sudo().with_context({}),  # pylint: disable=context-overridden
-        ).create(
+        if existing:
+            return existing
+        history = self.sudo().with_context(clean_context(self.env.context))
+        return history.create(
             {
                 "attempt_id": attempt.id,
                 "state": state,

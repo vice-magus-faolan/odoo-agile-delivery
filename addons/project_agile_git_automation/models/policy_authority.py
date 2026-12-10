@@ -25,9 +25,9 @@ STAGE_SETTINGS = (
 )
 
 
-def clean_context(env):
-    """Preserve only validated caller company selection,
-    never default/authority hints.
+def policy_company_context(env):
+    """Replace policy actor context with only its validated company selection.
+    Unlike ORM clean_context, this also discards non-default caller hints.
     """
     return {"allowed_company_ids": env.companies.ids}
 

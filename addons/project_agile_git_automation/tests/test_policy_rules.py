@@ -1370,6 +1370,25 @@ class TestGitPolicyRules(TransactionCase):
         with self.assertRaises(ValidationError):
             self._activate()
 
+    def test_retained_source_stage_survives_normal_stage_deletion(self):
+        stage = self.stages[1].with_user(self.manager)
+        unused = self.stages.create(
+            {"name": "Unused", "project_ids": [Command.link(self.project.id)]}
+        ).with_user(self.manager)
+        unused.unlink()
+        self.assertFalse(unused.exists())
+
+        activation = self._activate()
+        self.rule.unlink()  # Archives the rule but keeps its revision history.
+        with self.assertRaisesRegex(
+            ValidationError, "Policy stage history must be preserved"
+        ):
+            stage.unlink()
+
+        self.assertTrue(stage.exists())
+        self.assertEqual(self.revision.allowed_source_stage_ids, self.stages[:2])
+        self.assertTrue(activation.exists())
+
     def test_repository_identity_and_history_are_not_repurposable(self):
         activation = self._activate()
         with self.assertRaises(ValidationError):

@@ -97,7 +97,9 @@ class ProjectTaskType(models.Model):
             )
         return result
 
-    @api.ondelete(at_uninstall=False)
+    # Stages belong to Project, not the policy addon. Protect them whenever
+    # retained revisions reference them; native policy removal needs no exception.
+    @api.ondelete(at_uninstall=True)
     def _unlink_except_retained_policy_stage(self):
         if (
             self.env["project.git.policy.revision"]

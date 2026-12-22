@@ -72,6 +72,10 @@ def worker(env):
             env.cr.rollback()
             env.invalidate_all()
             retries += 1
+            if name == "loser" and data["ordering"] == "overlap":
+                # The first attempt may block or conflict before commit.
+                _wait(directory / "winner.json")
+                continue
             if name == "loser" and data["ordering"] == "contended" and retries == 1:
                 (directory / "loser.retrying").touch()
                 _wait(directory / "loser.retry")

@@ -38,7 +38,6 @@ def worker(env):
     _wait(directory / (name + ".go"))
     retries, outcome, result_id = 0, None, None
     while retries < 3:
-        (directory / (name + ".attempt")).touch()
         try:
             if data["action"] == "key":
                 result = identities.create(
@@ -53,12 +52,12 @@ def worker(env):
                 result = (
                     env[identity._revision_model].with_user(data["uid"]).create(values)
                 )
-            result_id = result.id
-            outcome = "applied"
             if name == "winner":
                 (directory / "winner.mutated").touch()
                 _wait(directory / "winner.commit")
             env.cr.commit()
+            result_id = result.id
+            outcome = "applied"
             break
         except (SerializationFailure, ConcurrencyError):
             env.cr.rollback()
@@ -66,7 +65,12 @@ def worker(env):
             identities = env[IDENTITIES[data["kind"]]].with_user(data["uid"])
             identity = identities.browse(data["identity_id"])
             retries += 1
-            time.sleep(0.1)
+            if name == "loser":
+                # Preserve the first real conflict; retry after the winner commits.
+                (directory / "loser.retrying").touch()
+                _wait(directory / "winner.json")
+            else:
+                time.sleep(0.1)
         except ValidationError:
             env.cr.rollback()
             outcome = "stale_rejected"
@@ -136,7 +140,7 @@ def _race(env, identity, manager, action, kind):
             (directory / "winner.go").touch()
             _wait(directory / "winner.mutated")
             (directory / "loser.go").touch()
-            _wait(directory / "loser.attempt")
+            _wait(directory / "loser.retrying")
             (directory / "winner.commit").touch()
             for process in processes:
                 stdout, stderr = process.communicate(timeout=40)

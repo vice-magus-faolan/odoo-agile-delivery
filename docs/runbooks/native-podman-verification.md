@@ -14,11 +14,12 @@ rootless Podman for the whole run: image build, database, every Odoo run, inspec
 teardown. Any other value, including an empty one, exits with status 2 before selection,
 tests or containers. Podman mode also exits with status 2, before it contacts any
 service or touches project state, unless the CLI is the local rootless engine:
-`CONTAINER_HOST` and `CONTAINER_CONNECTION` must be unset, `podman --version` must report
-the native CLI, `podman unshare true` must succeed and `podman info` must report rootless,
-non-remote operation. A remote client, including one made remote by `engine.remote` in
-`containers.conf` or podman-remote, rejects `podman unshare` without connecting; a rootful
-engine rejects it too. It uses no `podman-compose`, socket or Docker API shim.
+`CONTAINER_HOST` and `CONTAINER_CONNECTION` must be unset, `podman --version` must
+report the native CLI, `podman unshare true` must succeed and `podman info` must report
+rootless, non-remote operation. A remote client, including one made remote by
+`engine.remote` in `containers.conf` or podman-remote, rejects `podman unshare` without
+connecting; a rootful engine rejects it too. It uses no `podman-compose`, socket or
+Docker API shim.
 
 ## What stays the same
 
@@ -62,8 +63,8 @@ Docker Compose takes `POSTGRES_PASSWORD` from the exported environment or, faili
 from `.env` in the checkout. Native Podman runs take it only from the exported
 environment and otherwise use `odoo`. They never read or source `.env`, because sourcing
 would run it as shell code. Export `POSTGRES_PASSWORD` to use another value with Podman.
-`config/odoo.conf`, which both engines mount into Odoo, sets `db_password = odoo`; keep any
-override consistent with it.
+`config/odoo.conf`, which both engines mount into Odoo, sets `db_password = odoo`; keep
+any override consistent with it.
 
 ## Input permissions
 
@@ -71,8 +72,8 @@ Rootless Podman maps the image's Odoo user outside the checkout owner, so bind-m
 inputs must be readable by others. As before, the verifiers make the tracked public
 inputs readable: `config/odoo.conf`, `addons/` and, for `./scripts/verify`, `scripts/`.
 Each prior-source tree extracted with `git archive` is made readable as well. The
-verifier then checks the mode bits of those inputs and the extracted trees. It stops with
-status 2 if a umask, inherited default ACL or archive mode left a file without
+verifier then checks the mode bits of those inputs and the extracted trees. It stops
+with status 2 if a umask, inherited default ACL or archive mode left a file without
 other-read, or a directory without other-read and other-execute, permission.
 
 The check covers mode bits only. It does not evaluate named ACL entries, SELinux labels
@@ -84,12 +85,13 @@ remaps large image layers on first use.
 ## SELinux
 
 The verifier never relabels inputs (no `:z` or `:Z` mount option), never disables label
-separation (`--security-opt label=disable`) and never changes host permissions or policy.
-Where SELinux is enforcing, the existing labels of `config/odoo.conf`, `addons/`,
-`scripts/probes/` and the prior-source trees under `TMPDIR` must already allow rootless
-containers to read them. When `podman info` reports SELinux enabled, the verifier prints
-a reminder. If the labels deny access, Odoo cannot read its configuration or addons and
-the run fails. Granting that access is a host decision outside the verifier.
+separation (`--security-opt label=disable`) and never changes host permissions or
+policy. Where SELinux is enforcing, the existing labels of `config/odoo.conf`,
+`addons/`, `scripts/probes/` and the prior-source trees under `TMPDIR` must already
+allow rootless containers to read them. When `podman info` reports SELinux enabled, the
+verifier prints a reminder. If the labels deny access, Odoo cannot read its
+configuration or addons and the run fails. Granting that access is a host decision
+outside the verifier.
 
 ## One run at a time
 

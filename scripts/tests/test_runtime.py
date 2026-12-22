@@ -198,7 +198,9 @@ class RuntimeSelectionTest(unittest.TestCase):
             for tool in ("docker", "podman", "python3", "chmod", "git"):
                 stub = stub_bin / tool
                 body = podman if tool == "podman" else ""
-                stub.write_text(f'#!/bin/sh\n{body}\necho "{tool} $*" >> {log}\nexit 99\n')
+                stub.write_text(
+                    f'#!/bin/sh\n{body}\necho "{tool} $*" >> {log}\nexit 99\n'
+                )
                 stub.chmod(stat.S_IRWXU)
             environment = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
             for name in ("CONTAINER_HOST", "CONTAINER_CONNECTION"):
@@ -229,7 +231,10 @@ class RuntimeSelectionTest(unittest.TestCase):
         version = '--version) echo "podman version 4.3.1"; exit 0;;'
         local = "unshare) exit 0;;"
         cases = {
-            "shim": ({}, 'case "$1" in --version) echo "Docker version 29"; exit 0;; esac'),
+            "shim": (
+                {},
+                'case "$1" in --version) echo "Docker version 29"; exit 0;; esac',
+            ),
             "remote client": (
                 {},
                 f'case "$1" in {version} unshare) echo "cannot use command'
@@ -280,9 +285,15 @@ class PodmanLifecycleTest(EngineCase):
                 result = self.harness("runtime_begin\n", rules=rules)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 commands = self.commands()
-                self.assertEqual(commands[:2], ["podman --version", "podman unshare true"])
+                self.assertEqual(
+                    commands[:2], ["podman --version", "podman unshare true"]
+                )
                 self.assertFalse(
-                    [c for c in commands if c.split()[1] not in ("--version", "unshare", "info")]
+                    [
+                        c
+                        for c in commands
+                        if c.split()[1] not in ("--version", "unshare", "info")
+                    ]
                 )
         self.log.unlink(missing_ok=True)
         configured = self.harness(

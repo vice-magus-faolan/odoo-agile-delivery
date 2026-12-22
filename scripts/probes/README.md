@@ -20,7 +20,9 @@ Use only disposable databases; these probes commit synthetic data.
 
 Use a full Git clone with the prior revisions listed in `PRIOR_SOURCE_COMMITS` in
 `scripts/verify` available locally; a shallow clone is insufficient. Run from the
-repository root with Docker Compose v2 available:
+repository root with Docker Compose v2 available (or set `VERIFY_RUNTIME=podman` for
+native rootless Podman; see
+[the runbook](../../docs/runbooks/native-podman-verification.md)):
 
 ```bash
 ./scripts/verify

@@ -127,6 +127,10 @@ non-Document-Page addons in disposable databases, running native Odoo, browser
 and concurrency tests. It automatically removes its owned containers, volumes and
 networks on exit and checks that teardown completed.
 
+Docker Compose is the default and CI engine. Set `VERIFY_RUNTIME=podman` to run either
+verifier with native rootless Podman instead; see
+[native Podman verification](docs/runbooks/native-podman-verification.md).
+
 
 The planning-race probe runs as part of `./scripts/verify`, not as a standalone
 command. See [the probe guide](scripts/probes/README.md) for external process and
@@ -146,6 +150,7 @@ bridge description for the backend license boundary.
 ## Guides and architecture
 
 - [Solution history, access and recovery](docs/runbooks/solution-operations.md)
+- [Native rootless Podman verification](docs/runbooks/native-podman-verification.md)
 - [Document Page setup](addons/project_agile_document_page/README.rst#configuration)
 - [Native milestone releases and version limits](docs/adrs/005-release-version-model.md)
 - [Git dry-run behavior](docs/git-policy-dry-run.md) and

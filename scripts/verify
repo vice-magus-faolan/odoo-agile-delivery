@@ -2,14 +2,20 @@
 set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
+source "$ROOT/scripts/lib/runtime.sh"
+# Select the engine for the whole run first; an invalid selection does nothing.
+runtime_select
 WORKTREE_NAMESPACE=$(printf '%s' "$(basename "$ROOT")" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')
 # Always own a disposable project; never adopt an inherited development stack.
 COMPOSE_PROJECT_NAME="odoo-agile-verify-${WORKTREE_NAMESPACE%-}-$$"
 export COMPOSE_PROJECT_NAME
+VERIFY_PROJECT_NAME=$COMPOSE_PROJECT_NAME
 # Reuse one image tag per checkout, independently of disposable run projects.
 VERIFY_IMAGE_TAG=$(printf '%s' "$ROOT" | sha256sum | cut -d ' ' -f 1)
 export VERIFY_IMAGE_TAG
 COMPOSE=(docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.yaml -f compose.verify.yaml)
+COMPOSE_RUN_OPTIONS=()
+podman_profile_verify
 PRIOR_SOURCE_COMMITS=(898f0e105aed33aaeb6815fdc56edb10892f6165 2c974e580a436dacd9b526002f639e79fda544b1 0991cff1e5a53fd19c9fb24fb40941e7400beb3c 0e9ac4cd97359aa2df1fc1edaed49211fecda43c 1ab2436110e72d51dd81ad449e9cf22f906c25f1)
 DATABASE_INSTALL=odoo_agile_verify_install
 DATABASE_UPGRADE=odoo_agile_verify_upgrade
@@ -30,14 +36,15 @@ if [[ $MODE == none ]]; then
 fi
 
 
-source "$ROOT/scripts/lib/compose-teardown.sh"
+runtime_begin
 
 chmod a+r "$ROOT/config/odoo.conf"
 chmod -R a+rX "$ROOT/addons"
 # Public probes are bind-mounted and executed as the non-root Odoo user too.
 chmod -R a+rX "$ROOT/scripts"
+runtime_require_public_inputs "$ROOT/config/odoo.conf" "$ROOT/addons" "$ROOT/scripts/probes"
 python3 -m compileall -q addons scripts
-"${COMPOSE[@]}" build odoo
+runtime_build_odoo
 
 reset_verification_database() {
     local database=$1
@@ -46,9 +53,9 @@ reset_verification_database() {
     for configured_database in "${VERIFICATION_DATABASES[@]}"; do
         if [[ $configured_database == "$database" ]]; then
             printf "%s\n" "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'database_name' AND pid <> pg_backend_pid();" \
-                | "${COMPOSE[@]}" exec -T db psql -v ON_ERROR_STOP=1 -U odoo -d postgres \
+                | runtime_db_exec psql -v ON_ERROR_STOP=1 -U odoo -d postgres \
                     -v database_name="$database"
-            "${COMPOSE[@]}" exec -T db dropdb -U odoo --if-exists "$database"
+            runtime_db_exec dropdb -U odoo --if-exists "$database"
             return
         fi
     done
@@ -58,7 +65,14 @@ reset_verification_database() {
 }
 
 run_odoo() {
-    "${COMPOSE[@]}" run --rm odoo odoo --config=/etc/odoo/odoo.conf --stop-after-init --without-demo=True --log-level test "$@"
+    runtime_odoo -- odoo --config=/etc/odoo/odoo.conf --stop-after-init --without-demo=True --log-level test "$@"
+}
+
+# odoo_shell DATABASE [runtime_odoo options]: run stdin in an Odoo shell.
+odoo_shell() {
+    local database=$1
+    shift
+    runtime_odoo --stdin "$@" -- odoo shell --config=/etc/odoo/odoo.conf --database "$database" --no-http
 }
 
 # Select tests only in standalone registries, without testing every prerequisite.
@@ -88,7 +102,7 @@ uninstall_module() {
         "module = env[\"ir.module.module\"].search([(\"name\", \"=\", \"$1\")], limit=1)" \
         "module.button_immediate_uninstall()" \
         "env.cr.commit()" \
-        | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$database" --no-http 2>&1 \
+        | odoo_shell "$database" 2>&1 \
         | tee "$output" || status=$?
     # Odoo can log teardown SQL errors yet let its shell exit successfully.
     # Inspect only this uninstall, not expected negative-test diagnostics.
@@ -103,10 +117,17 @@ uninstall_module() {
 solution_lifecycle() {
     local phase=$1
     { printf 'PHASE = "%s"\n' "$phase"; cat "$ROOT/scripts/probes/solution_lifecycle_probe.py"; } \
-        | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http
+        | odoo_shell "$DATABASE_INSTALL"
 }
 
-"${COMPOSE[@]}" up -d --wait db
+# probe PHASE FILE DATABASE [runtime_odoo options]: run a phase-prefixed probe.
+probe() {
+    local phase=$1 file=$2 database=$3
+    shift 3
+    { printf 'PHASE = "%s"\n' "$phase"; cat "$ROOT/scripts/probes/$file"; } | odoo_shell "$database" "$@"
+}
+
+runtime_start_db
 for PRIOR_SOURCE_COMMIT in "${PRIOR_SOURCE_COMMITS[@]}"; do
     reset_verification_database "$DATABASE_UPGRADE"
     # Install each supported prior source into the same owned DB used for its update.
@@ -122,26 +143,28 @@ for PRIOR_SOURCE_COMMIT in "${PRIOR_SOURCE_COMMITS[@]}"; do
         git -C "$ROOT" archive "$PRIOR_SOURCE_COMMIT" addons | tar -x -C "$PRIOR_SOURCE_ROOT"
         chmod a+rx "$PRIOR_SOURCE_ROOT"
         chmod -R a+rX "$PRIOR_SOURCE_ROOT/addons"
+        # Extraction honours umask and inherited ACLs; refuse an unreadable tree.
+        runtime_require_public_inputs "$PRIOR_SOURCE_ROOT/addons"
         printf "Prior-source install: %s\n" "$PRIOR_SOURCE_COMMIT"
-        "${COMPOSE[@]}" run --rm -v "$PRIOR_SOURCE_ROOT/addons:/mnt/extra-addons:ro" odoo \
+        runtime_odoo --addons "$PRIOR_SOURCE_ROOT/addons" -- \
             odoo --config=/etc/odoo/odoo.conf --stop-after-init --without-demo=True \
             --database "$DATABASE_UPGRADE" --init "$MODULES"
-        { printf "PHASE = \"seed\"\n"; cat "$ROOT/scripts/probes/item_type_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T -v "$PRIOR_SOURCE_ROOT/addons:/mnt/extra-addons:ro" odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+        probe seed item_type_lifecycle_probe.py "$DATABASE_UPGRADE" --addons "$PRIOR_SOURCE_ROOT/addons"
         if [[ $PRIOR_SOURCE_COMMIT == 0e9ac4cd97359aa2df1fc1edaed49211fecda43c ]]; then
-            { printf 'PHASE = "seed_legacy_proxy"\n'; cat "$ROOT/scripts/probes/solution_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T -v "$PRIOR_SOURCE_ROOT/addons:/mnt/extra-addons:ro" odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+            probe seed_legacy_proxy solution_lifecycle_probe.py "$DATABASE_UPGRADE" --addons "$PRIOR_SOURCE_ROOT/addons"
         fi
     )
     printf "%s\n" "Prior-source population complete; updating the same database with candidate source."
     run_odoo --database "$DATABASE_UPGRADE" --update "$MODULES"
-    { printf "PHASE = \"check\"\n"; cat "$ROOT/scripts/probes/item_type_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+    probe check item_type_lifecycle_probe.py "$DATABASE_UPGRADE"
     if [[ $PRIOR_SOURCE_COMMIT == 0e9ac4cd97359aa2df1fc1edaed49211fecda43c ]]; then
-        { printf 'PHASE = "check_legacy_proxy"\n'; cat "$ROOT/scripts/probes/solution_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+        probe check_legacy_proxy solution_lifecycle_probe.py "$DATABASE_UPGRADE"
     fi
     if [[ $PRIOR_SOURCE_COMMIT == 1ab2436110e72d51dd81ad449e9cf22f906c25f1 ]]; then
         for phase in template_edit template_clear; do
-            { printf "PHASE = \"%s\"\n" "$phase"; cat "$ROOT/scripts/probes/item_type_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+            probe "$phase" item_type_lifecycle_probe.py "$DATABASE_UPGRADE"
             run_odoo --database "$DATABASE_UPGRADE" --update project_agile
-            { printf "PHASE = \"template_check\"\n"; cat "$ROOT/scripts/probes/item_type_lifecycle_probe.py"; } | "${COMPOSE[@]}" run --rm -T odoo odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_UPGRADE" --no-http
+            probe template_check item_type_lifecycle_probe.py "$DATABASE_UPGRADE"
         done
     fi
     printf "%s\n" "Upgrade smoke test passed for $MODULES from $PRIOR_SOURCE_COMMIT."
@@ -151,9 +174,7 @@ run_unit_install "$DATABASE_INSTALL" project_agile_git_automation
 printf "%s\n" "Independent optional Git policy install passed (without GitHub or Scrum)."
 reset_verification_database "$DATABASE_INSTALL"
 run_unit_install "$DATABASE_INSTALL" project_agile_solution
-"${COMPOSE[@]}" run --rm -T odoo \
-    odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http \
-    < "$ROOT/scripts/probes/solution_concurrency_probe.py"
+odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_concurrency_probe.py"
 printf "%s\n" "Independent optional solution install passed (without Scrum, Git, Sales or document backend)."
 solution_lifecycle seed_core
 run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution
@@ -168,9 +189,7 @@ run_unit_install "$DATABASE_INSTALL" project_agile_solution,sale_project project
 printf "%s\n" "Independent optional Solution and Sales template confirmation install passed (without Git automation)."
 reset_verification_database "$DATABASE_INSTALL"
 run_unit_install "$DATABASE_INSTALL" project_agile_solution_scrum project_agile_solution,project_agile_solution_scrum
-"${COMPOSE[@]}" run --rm -T odoo \
-    odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http \
-    < "$ROOT/scripts/probes/solution_scrum_probe.py"
+odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_scrum_probe.py"
 printf "%s\n" "Independent optional solution Scrum bridge install and native relink/event races passed."
 solution_lifecycle seed_bridge
 run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution,project_agile_solution_scrum
@@ -188,17 +207,11 @@ TEST_TAGS=/${COMBINED_ADDONS//,/,/},/project:TestProjectSharingUi,/hr_timesheet:
 printf "Combined unit suites: %s\n" "$TEST_TAGS"
 run_odoo --database "$DATABASE_INSTALL" --init "$MODULES" --test-enable --test-tags "$TEST_TAGS"
 printf "%s\n" "Clean install passed for $MODULES."
-"${COMPOSE[@]}" run --rm -T odoo \
-    odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http \
-    < "$ROOT/scripts/probes/planning_concurrency_probe.py"
+odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/planning_concurrency_probe.py"
 printf "%s\n" "Planning assign/return and reorder independent-process races passed."
-"${COMPOSE[@]}" run --rm -T odoo \
-    odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http \
-    < "$ROOT/scripts/probes/git_policy_concurrency_probe.py"
+odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/git_policy_concurrency_probe.py"
 printf "%s\n" "Native Git policy scheduling, budget interruption, independent-process races and crash recovery passed."
-"${COMPOSE[@]}" run --rm -T odoo \
-    odoo shell --config=/etc/odoo/odoo.conf --database "$DATABASE_INSTALL" --no-http \
-    < "$ROOT/scripts/probes/github_association_concurrency_probe.py"
+odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/github_association_concurrency_probe.py"
 printf "%s\n" "Current-delivery association proof and independent-process duplicate recovery passed."
 reset_verification_database "$DATABASE_REINSTALL"
 run_odoo --database "$DATABASE_REINSTALL" --init "$MODULES"

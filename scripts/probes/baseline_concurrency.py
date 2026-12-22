@@ -60,7 +60,6 @@ def worker(env):
     _wait(directory / (name + ".go"))
     retries, outcome, first_conflict = 0, None, None
     while retries < 3:
-        (directory / (name + ".attempt")).touch()
         try:
             if data.get("client_uid"):
                 _portal_apply(env, data)
@@ -93,10 +92,11 @@ def worker(env):
             )
             retries += 1
             (directory / (name + ".observed")).touch()
-            if name == "loser" and data.get("client_uid"):
-                # Keep the real first overlap conflict, then retry after commit.
+            if name == "loser":
+                # Do not spend retries while the winner is still committing.
                 _wait(directory / "winner.json")
-            time.sleep(0.1)
+            else:
+                time.sleep(0.1)
         except (AccessError, ValidationError):
             env.cr.rollback()
             outcome = "stale_rejected"
@@ -175,9 +175,8 @@ def _race(env, revision, uid, action, *, portal=None, ordering="overlap"):
                 (directory / "winner.commit").touch()
                 _wait(directory / "winner.json")
             (directory / "loser.go").touch()
-            # Portal overlap is controlled through the actual first result, not
-            # merely entry into the action before the winner is allowed to commit.
-            _wait(directory / ("loser.observed" if portal else "loser.attempt"))
+            # Hold the overlap until the loser has an actual first result.
+            _wait(directory / "loser.observed")
             (directory / "winner.commit").touch()
             for process in processes:
                 stdout, stderr = process.communicate(timeout=40)

@@ -16,6 +16,9 @@ VERIFY_PROJECT_LABEL=odoo-agile-delivery.verify.project
 # Exit status for a refused start (overlap, survivor or unreadable inventory).
 VERIFY_REFUSED=75
 VERIFY_TEARDOWN_STOP=0
+VERIFY_RUNBOOK=docs/runbooks/native-podman-verification.md
+# Teardown re-enters this file in an isolated process.
+RUNTIME_LIB=${BASH_SOURCE[0]}
 
 runtime_select() {
     VERIFY_RUNTIME=${VERIFY_RUNTIME-docker}
@@ -34,22 +37,41 @@ runtime_select() {
     export VERIFY_RUNTIME
 }
 
+# Native mode must be the local rootless engine before any command can reach
+# a service. `podman unshare` exists only in the local client and works only
+# rootless. A remote client (CONTAINER_HOST, CONTAINER_CONNECTION, an
+# `engine.remote` default in containers.conf, or podman-remote) rejects it
+# without setting up a connection.
 podman_check_host() {
-    local version info
+    local version info rootless remote selinux cgroups manager store
+    if [[ -n ${CONTAINER_HOST+set}${CONTAINER_CONNECTION+set} ]]; then
+        printf '%s\n' "VERIFY_RUNTIME=podman uses the local engine only; unset CONTAINER_HOST and CONTAINER_CONNECTION." >&2
+        return 1
+    fi
     if ! version=$(podman --version 2>/dev/null) || [[ $version != "podman version "* ]]; then
         printf '%s\n' "VERIFY_RUNTIME=podman requires the native podman CLI." >&2
         return 1
     fi
-    if ! info=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupManager}}'); then
+    if ! podman unshare true; then
+        printf 'VERIFY_RUNTIME=podman requires the local rootless engine; this CLI is remote or rootful. See %s.\n' "$VERIFY_RUNBOOK" >&2
+        return 1
+    fi
+    if ! info=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.ServiceIsRemote}} {{.Host.Security.SELinuxEnabled}} {{.Host.CgroupsVersion}} {{.Host.CgroupManager}} {{.Store.GraphRoot}}'); then
         printf '%s\n' "Podman host inspection failed." >&2
         return 1
     fi
-    if [[ $info != "true "* ]]; then
-        printf 'VERIFY_RUNTIME=podman supports rootless Podman only (rootless, cgroups, manager: %s).\n' "$info" >&2
+    read -r rootless remote selinux cgroups manager store <<< "$info"
+    if [[ $rootless != true || $remote != false || -z $store ]]; then
+        printf 'VERIFY_RUNTIME=podman supports local rootless Podman only (rootless %s, remote %s).\n' "$rootless" "$remote" >&2
         return 1
     fi
-    printf 'Verification runtime: podman (%s; rootless, cgroups, manager: %s)\n' "${version#podman version }" "${info#true }"
+    VERIFY_PODMAN_STORE=$store
+    printf 'Verification runtime: podman (%s; local rootless, cgroups %s, manager %s, store %s)\n' \
+        "${version#podman version }" "$cgroups" "$manager" "$store"
     printf '%s\n' "Podman runs configure no CPU or memory caps; none are claimed or enforced."
+    if [[ $selinux == true ]]; then
+        printf 'SELinux is enabled: inputs are mounted without relabeling and must already be readable by containers (%s).\n' "$VERIFY_RUNBOOK"
+    fi
 }
 
 # Podman children must not inherit the account-wide lock: a long-lived helper
@@ -69,16 +91,6 @@ runtime_podman_bounded() {
         timeout "$seconds" podman "$@" {VERIFY_LOCK_FD}>&-
     else
         timeout "$seconds" podman "$@"
-    fi
-}
-
-# Run a teardown command in its own session so that a later signal to the
-# verifier's process group cannot interrupt removal half way.
-runtime_isolated() {
-    if [[ -n ${VERIFY_LOCK_FD:-} ]]; then
-        setsid -w "$@" {VERIFY_LOCK_FD}>&-
-    else
-        setsid -w "$@"
     fi
 }
 
@@ -110,7 +122,9 @@ runtime_dockerfile_base() {
 
 # Inputs bind-mounted read-only are read by the image's unprivileged user, which
 # rootless Podman maps outside the checkout owner. Fail closed when umask, ACL
-# inheritance or an archive left any input unreadable to others.
+# inheritance or an archive left any input without the other-read mode bits.
+# Named ACL entries, SELinux labels and symlink targets are not evaluated; such
+# a denial fails later at the container read (see the runbook).
 runtime_require_public_inputs() {
     local path unreadable
     for path in "$@"; do
@@ -127,6 +141,8 @@ runtime_require_public_inputs() {
 
 # Podman equivalents of compose.yaml with compose.verify.yaml. The contract test
 # in scripts/tests/test_runtime.py compares these with `docker compose config`.
+# Unlike Compose, the native profile never reads or sources .env: only an
+# exported POSTGRES_PASSWORD overrides the default.
 podman_profile_verify() {
     PODMAN_ODOO_DOCKERFILE=Dockerfile.verify
     PODMAN_ODOO_TAG=localhost/odoo-agile-delivery-verify:$VERIFY_IMAGE_TAG
@@ -154,15 +170,20 @@ podman_profile_oca_document_page() {
     PODMAN_ODOO_OPTIONS=(--volume "$ROOT/config/odoo.conf:/etc/odoo/odoo.conf:ro")
 }
 
+# Lock the rootless store directory itself, so runs that share a store
+# serialize whatever their XDG_RUNTIME_DIR or entry point. Manual recovery
+# takes the same lock (see the runbook).
 podman_acquire_lock() {
-    local lock=${VERIFY_PODMAN_LOCK:-${XDG_RUNTIME_DIR:-$HOME/.cache}/odoo-agile-delivery-verify.lock}
-    mkdir -p -- "$(dirname -- "$lock")"
-    exec {VERIFY_LOCK_FD}>>"$lock"
-    if ! flock -n "$VERIFY_LOCK_FD"; then
-        printf 'Another Podman verification holds %s; refusing to overlap.\n' "$lock" >&2
+    local store=$VERIFY_PODMAN_STORE
+    if ! exec {VERIFY_LOCK_FD}<"$store"; then
+        printf 'Cannot open the Podman store %s for locking; refusing to start.\n' "$store" >&2
         exit "$VERIFY_REFUSED"
     fi
-    printf 'Holding Podman verification lock: %s\n' "$lock"
+    if ! flock -n "$VERIFY_LOCK_FD"; then
+        printf 'Another Podman verification or recovery holds the store %s; refusing to overlap.\n' "$store" >&2
+        exit "$VERIFY_REFUSED"
+    fi
+    printf 'Holding Podman verification lock on store: %s\n' "$store"
 }
 
 podman_inventory() {
@@ -183,7 +204,7 @@ podman_refuse_survivors() {
             exit "$VERIFY_REFUSED"
         fi
         if [[ -n $resources ]]; then
-            printf 'Podman verification %s resources survive another run; refusing to start. See README (native rootless Podman) for recovery.\n%s\n' "$kind" "$resources" >&2
+            printf 'Podman verification %s resources survive another run; refusing to start. Recover them as described in %s (Survivors).\n%s\n' "$kind" "$VERIFY_RUNBOOK" "$resources" >&2
             exit "$VERIFY_REFUSED"
         fi
     done
@@ -246,31 +267,48 @@ runtime_start_db() {
 
 # Rootless Podman schedules healthchecks through systemd, which is not
 # assumed. Poll the Compose healthcheck command plus a real TCP query through
-# the internal network alias, within a bounded deadline.
+# the internal network alias. Every command is bounded by the time left, and a
+# success at or after the deadline counts as a timeout.
 podman_wait_for_db() {
-    local container="$VERIFY_PROJECT_NAME-db" limit=${VERIFY_DB_READY_SECONDS:-180} started=$SECONDS state
-    while (( SECONDS - started < limit )); do
-        state=$(runtime_podman inspect --format '{{.State.Status}}' "$container") || return $?
+    local container="$VERIFY_PROJECT_NAME-db" limit=${VERIFY_DB_READY_SECONDS:-180} started=$SECONDS
+    local deadline state seconds
+    deadline=$(( started + limit ))
+    while seconds=$(podman_remaining "$deadline" 10); do
+        if ! state=$(runtime_podman_bounded "$seconds" inspect --format '{{.State.Status}}' "$container"); then
+            printf '%s\n' "Podman database inspection failed or exceeded the readiness deadline." >&2
+            return 1
+        fi
         if [[ $state != running ]]; then
             printf 'Podman database container stopped before readiness (%s).\n' "$state" >&2
             runtime_podman logs --tail 50 "$container" >&2 || true
             return 1
         fi
-        if podman_db_ready "$container"; then
+        if podman_db_ready "$container" "$deadline" && (( SECONDS < deadline )); then
             printf 'Podman database ready after %ss (TCP query through the internal alias db).\n' "$(( SECONDS - started ))"
             return 0
         fi
-        sleep 2
+        seconds=$(podman_remaining "$deadline" 2) || break
+        sleep "$seconds"
     done
     printf 'Podman database was not ready within %ss.\n' "$limit" >&2
     runtime_podman logs --tail 50 "$container" >&2 || true
     return 1
 }
 
+# podman_remaining DEADLINE CAP: print whole seconds left before DEADLINE, at
+# most CAP; fail once none remain (timeout 0 would mean no bound at all).
+podman_remaining() {
+    local seconds=$(( $1 - SECONDS ))
+    (( seconds > 0 )) || return 1
+    printf '%s\n' "$(( seconds < $2 ? seconds : $2 ))"
+}
+
 podman_db_ready() {
-    local container=$1 answer
-    runtime_podman_bounded 10 exec "$container" pg_isready -h 127.0.0.1 -U odoo -d postgres >/dev/null 2>&1 || return $?
-    answer=$(runtime_podman_bounded 10 exec --env PGPASSWORD="$PODMAN_DB_PASSWORD" "$container" \
+    local container=$1 deadline=$2 answer seconds
+    seconds=$(podman_remaining "$deadline" 10) || return 1
+    runtime_podman_bounded "$seconds" exec "$container" pg_isready -h 127.0.0.1 -U odoo -d postgres >/dev/null 2>&1 || return $?
+    seconds=$(podman_remaining "$deadline" 10) || return 1
+    answer=$(runtime_podman_bounded "$seconds" exec --env PGPASSWORD="$PODMAN_DB_PASSWORD" "$container" \
         psql -h db -U odoo -d postgres -Atqc 'SELECT 1' 2>/dev/null) || return $?
     [[ $answer == 1 ]]
 }
@@ -326,7 +364,7 @@ podman_remove_project() {
             # PostgreSQL may need more than the default 10s for its final checkpoint.
             grace=()
             if [[ $kind == container ]]; then grace=(--time 60); fi
-            runtime_isolated podman "$kind" rm -f "${grace[@]}" "${resources[@]}" >/dev/null || failed=1
+            runtime_podman "$kind" rm -f "${grace[@]}" "${resources[@]}" >/dev/null || failed=1
         fi
     done
     return "$failed"
@@ -334,7 +372,7 @@ podman_remove_project() {
 
 runtime_remove_project() {
     if [[ $VERIFY_RUNTIME == docker ]]; then
-        runtime_isolated "${COMPOSE[@]}" down --volumes --remove-orphans
+        "${COMPOSE[@]}" down --volumes --remove-orphans
     else
         podman_remove_project
     fi
@@ -352,13 +390,14 @@ runtime_inventory() {
     fi
 }
 
-cleanup_verification_resources() {
-    local status=$? failed=0 kind resources
-    trap - EXIT
-    # Record a stop during teardown and honor it only after removal finishes.
-    trap 'VERIFY_TEARDOWN_STOP=130' INT
-    trap 'VERIFY_TEARDOWN_STOP=143' TERM
-    printf 'Verification teardown started: %s (status %s)\n' "$VERIFY_PROJECT_NAME" "$status" >&2
+# runtime_teardown PROJECT COMPOSE...: remove the project, then confirm by
+# label that no container (including stopped), volume or network remains.
+# Runs only inside runtime_teardown_isolated.
+runtime_teardown() {
+    local failed=0 kind resources
+    VERIFY_PROJECT_NAME=$1
+    shift
+    COMPOSE=("$@")
     runtime_remove_project || failed=1
     for kind in container volume network; do
         if ! resources=$(runtime_inventory "$kind"); then
@@ -369,8 +408,51 @@ cleanup_verification_resources() {
             failed=1
         fi
     done
-    if (( failed )); then
+    return "$failed"
+}
+
+# Run the whole teardown, from inventory through the final checks, in its own
+# session within VERIFY_TEARDOWN_SECONDS, so a later stop to the verifier's
+# process group cannot skip removal and a hung engine cannot block the exit.
+# The child keeps the store lock until it finishes; its engine calls do not.
+runtime_teardown_isolated() {
+    local pid status
+    # Ignored signals survive fork and exec, so a stop that arrives before the
+    # child has left this process group cannot kill it.
+    trap '' INT TERM
+    VERIFY_LOCK_FD=${VERIFY_LOCK_FD:-} setsid -w timeout -k 10 "${VERIFY_TEARDOWN_SECONDS:-300}" \
+        bash -c 'source "$1" && shift && runtime_teardown "$@"' runtime-teardown \
+        "$RUNTIME_LIB" "$VERIFY_PROJECT_NAME" "${COMPOSE[@]}" &
+    pid=$!
+    trap 'VERIFY_TEARDOWN_STOP=130' INT
+    trap 'VERIFY_TEARDOWN_STOP=143' TERM
+    while :; do
+        if wait "$pid"; then
+            return 0
+        else
+            status=$?
+        fi
+        # A recorded stop interrupts wait; keep waiting for the child itself.
+        kill -0 "$pid" 2>/dev/null || return "$status"
+    done
+}
+
+cleanup_verification_resources() {
+    local status=$? teardown=0
+    trap - EXIT
+    # Record a stop during teardown and honor it only after teardown finishes.
+    trap 'VERIFY_TEARDOWN_STOP=130' INT
+    trap 'VERIFY_TEARDOWN_STOP=143' TERM
+    printf 'Verification teardown started: %s (status %s)\n' "$VERIFY_PROJECT_NAME" "$status" >&2
+    runtime_teardown_isolated || teardown=$?
+    if (( teardown )); then
+        if (( teardown == 124 || teardown == 137 )); then
+            printf 'Verification teardown exceeded %ss and was stopped; resources may remain.\n' "${VERIFY_TEARDOWN_SECONDS:-300}" >&2
+        fi
         printf 'Verification teardown failed; original verification status: %s\n' "$status" >&2
+        if [[ $VERIFY_RUNTIME == podman ]]; then
+            printf 'Recover remaining resources as described in %s (Survivors).\n' "$VERIFY_RUNBOOK" >&2
+        fi
         (( status != 0 )) || status=1
     else
         printf 'Verification teardown complete: %s (no containers, volumes or networks)\n' "$VERIFY_PROJECT_NAME" >&2

@@ -12,9 +12,13 @@ VERIFY_RUNTIME=podman ./scripts/verify-oca-document-page
 `VERIFY_RUNTIME` unset or `docker` selects Docker Compose. `podman` selects native
 rootless Podman for the whole run: image build, database, every Odoo run, inspection and
 teardown. Any other value, including an empty one, exits with status 2 before selection,
-tests or containers. Podman mode also exits with status 2 unless `podman --version`
-reports the native Podman CLI and `podman info` reports rootless mode. It uses no
-`podman-compose`, socket or Docker API shim.
+tests or containers. Podman mode also exits with status 2, before it contacts any
+service or touches project state, unless the CLI is the local rootless engine:
+`CONTAINER_HOST` and `CONTAINER_CONNECTION` must be unset, `podman --version` must report
+the native CLI, `podman unshare true` must succeed and `podman info` must report rootless,
+non-remote operation. A remote client, including one made remote by `engine.remote` in
+`containers.conf` or podman-remote, rejects `podman unshare` without connecting; a rootful
+engine rejects it too. It uses no `podman-compose`, socket or Docker API shim.
 
 ## What stays the same
 
@@ -48,8 +52,18 @@ resolved Compose configuration wherever Docker Compose is installed, including C
 Rootless Podman runs healthchecks through systemd timers, which the verifier does not
 assume. It instead waits for the database with the Compose healthcheck command plus a
 real TCP query through the internal `db` alias, within `VERIFY_DB_READY_SECONDS`
-(default 180). A stopped database or an expired deadline fails the run with the
-container log.
+(default 180), measured in whole seconds. Each check is bounded by the time left, and a
+check that succeeds at or after the deadline counts as a timeout. A stopped database or
+an expired deadline fails the run.
+
+## Database password
+
+Docker Compose takes `POSTGRES_PASSWORD` from the exported environment or, failing that,
+from `.env` in the checkout. Native Podman runs take it only from the exported
+environment and otherwise use `odoo`. They never read or source `.env`, because sourcing
+would run it as shell code. Export `POSTGRES_PASSWORD` to use another value with Podman.
+`config/odoo.conf`, which both engines mount into Odoo, sets `db_password = odoo`; keep any
+override consistent with it.
 
 ## Input permissions
 
@@ -57,22 +71,53 @@ Rootless Podman maps the image's Odoo user outside the checkout owner, so bind-m
 inputs must be readable by others. As before, the verifiers make the tracked public
 inputs readable: `config/odoo.conf`, `addons/` and, for `./scripts/verify`, `scripts/`.
 Each prior-source tree extracted with `git archive` is made readable as well. The
-verifier then checks those inputs and the extracted trees and stops with status 2 if a
-umask, inherited ACL or archive mode left anything unreadable. It does not use
-`--userns=keep-id`, which remaps large image layers on first use.
+verifier then checks the mode bits of those inputs and the extracted trees. It stops with
+status 2 if a umask, inherited default ACL or archive mode left a file without
+other-read, or a directory without other-read and other-execute, permission.
+
+The check covers mode bits only. It does not evaluate named ACL entries, SELinux labels
+or symlink targets: symlinks are skipped, and a target outside a mounted tree is not
+visible in the container. Such a denial still fails the run, but later, at the container
+read, with a status other than 2. The verifier does not use `--userns=keep-id`, which
+remaps large image layers on first use.
+
+## SELinux
+
+The verifier never relabels inputs (no `:z` or `:Z` mount option), never disables label
+separation (`--security-opt label=disable`) and never changes host permissions or policy.
+Where SELinux is enforcing, the existing labels of `config/odoo.conf`, `addons/`,
+`scripts/probes/` and the prior-source trees under `TMPDIR` must already allow rootless
+containers to read them. When `podman info` reports SELinux enabled, the verifier prints
+a reminder. If the labels deny access, Odoo cannot read its configuration or addons and
+the run fails. Granting that access is a host decision outside the verifier.
 
 ## One run at a time
 
-Podman runs of both verifiers share an account-wide lock,
-`$XDG_RUNTIME_DIR/odoo-agile-delivery-verify.lock` (override with `VERIFY_PODMAN_LOCK`).
-A second run exits with status 75 instead of overlapping. After taking the lock, the
-verifier also exits with status 75, creating nothing, if any container, volume or
-network labelled `odoo-agile-delivery.verify.project` survives from an earlier run or if
-that inventory cannot be read. The verifier never adopts or removes another project's
-resources.
+Podman runs of both verifiers take an `flock` on the rootless store directory reported
+by `podman info --format '{{.Store.GraphRoot}}'`. Every run that uses the same store
+serializes on it, whichever verifier it is and whatever its `XDG_RUNTIME_DIR`; there is
+no separate lock file or override. A second run exits with status 75 instead of
+overlapping. After taking the lock, the verifier also exits with status 75, creating
+nothing, if any container, volume or network labelled
+`odoo-agile-delivery.verify.project` survives from an earlier run or if that inventory
+cannot be read. The verifier never adopts or removes another project's resources. A run
+keeps the lock until its teardown finishes, even if the verifier itself is killed during
+teardown.
+
+### Survivors
 
 A survivor means a verifier was killed without teardown, for example by `SIGKILL` or
-host failure. Inspect it with:
+host failure, or that its teardown failed or exceeded its deadline. Recover it as the
+same account and under the same lock, so that no verifier can be running or start while
+you work:
+
+```bash
+podman unshare true  # fails unless this CLI is the local rootless engine
+store=$(podman info --format '{{.Store.GraphRoot}}')
+flock --nonblock --close "$store" bash  # exits 1 while a verifier holds the store
+```
+
+In that shell, inspect the survivors:
 
 ```bash
 podman ps -a --filter label=odoo-agile-delivery.verify.project \
@@ -81,19 +126,23 @@ podman volume ls --filter label=odoo-agile-delivery.verify.project
 podman network ls --filter label=odoo-agile-delivery.verify.project
 ```
 
-Confirm that no verifier still holds the lock and keep any logs you need. Then remove
-only the listed resources of that project: containers first, then its volumes and
-network. Leave unrelated containers, images and volumes alone.
+Keep any logs you need. Then remove only the listed resources of that project:
+containers first, then its volumes and network. Leave unrelated containers, images and
+volumes alone. Exit the shell to release the lock.
 
 ## Teardown and exit status
 
 On every exit the verifier removes its own labelled containers, volumes and network,
 then checks label-filtered container (including stopped), volume and network
-inventories. A failing phase keeps its exit status. Teardown that leaves resources, or
-whose inventory fails, turns success into status 1. `INT` and `TERM` exit with 130 and
-143 after teardown. A further stop during teardown is recorded; removal finishes in its
-own session and the stop is honored afterwards. The same teardown applies to Docker
-Compose projects.
+inventories. The whole teardown, from the first inventory through removal and the final
+checks, runs in its own session: a further `INT` or `TERM` to the verifier's process
+group cannot interrupt it, and the stop is recorded and honored afterwards. Teardown is
+bounded by `VERIFY_TEARDOWN_SECONDS` (default 300); one that exceeds it is stopped.
+
+A failing phase keeps its exit status. Teardown that fails, leaves resources, exceeds
+its deadline or whose inventory fails turns success into status 1; under Podman it also
+points to the survivor procedure above. `INT` and `TERM` exit with 130 and 143 after
+teardown. The same teardown applies to Docker Compose projects.
 
 ## Limitations
 

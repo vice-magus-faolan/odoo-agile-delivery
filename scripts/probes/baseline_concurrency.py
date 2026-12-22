@@ -73,12 +73,13 @@ def worker(env):
                 revision.action_submit()
             else:
                 revision.action_approve()
-            outcome = "applied"
             (directory / (name + ".observed")).touch()
             if name == "winner":
                 (directory / "winner.mutated").touch()
                 _wait(directory / "winner.commit")
             env.cr.commit()
+            # Only a committed action counts; a failed commit retries above.
+            outcome = "applied"
             break
         except (SerializationFailure, ConcurrencyError) as error:
             if first_conflict is None:

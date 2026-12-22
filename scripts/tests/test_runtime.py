@@ -3,19 +3,23 @@
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+LIB = ROOT / "scripts" / "lib" / "runtime.sh"
 OWNER = "label=odoo-agile-delivery.verify.project=proj"
 SURVIVOR = "label=odoo-agile-delivery.verify.project"
 PRIOR = "/prior/addons"
 PUBLISH = {"-p", "--publish", "--publish-all", "-P"}
+RUNBOOK = "docs/runbooks/native-podman-verification.md"
 # Records argv and answers from ordered rules: glob, status, output, uses, action.
 FAKE_ENGINE = textwrap.dedent(
     """\
@@ -24,13 +28,14 @@ FAKE_ENGINE = textwrap.dedent(
     name = os.path.basename(sys.argv[0])
     args = sys.argv[1:]
     line = " ".join([name, *args])
-    lock = os.environ.get("VERIFY_PODMAN_LOCK")
-    inherited = lock and any(
-        os.path.realpath(f"/proc/self/fd/{fd}") == os.path.realpath(lock)
+    store = os.environ.get("FAKE_STORE")
+    inherited = store and any(
+        os.path.realpath(f"/proc/self/fd/{fd}") == os.path.realpath(store)
         for fd in os.listdir("/proc/self/fd")
     )
+    record = {"argv": [name, *args], "lock": bool(inherited), "pid": os.getpid()}
     with open(os.environ["FAKE_LOG"], "a") as log:
-        log.write(json.dumps({"argv": [name, *args], "lock": bool(inherited)}) + "\\n")
+        log.write(json.dumps(record) + "\\n")
     state_path = os.environ["FAKE_RULES"] + ".used"
     used = json.load(open(state_path)) if os.path.exists(state_path) else {}
     for index, rule in enumerate(json.load(open(os.environ["FAKE_RULES"]))):
@@ -47,14 +52,11 @@ FAKE_ENGINE = textwrap.dedent(
         if rule.get("signal_group"):
             os.killpg(int(os.environ["FAKE_PGID"]), signal.SIGTERM)
             time.sleep(0.5)
+        time.sleep(rule.get("sleep", 0))
         sys.stdout.write(rule.get("out", ""))
         sys.exit(rule.get("rc", 0))
     """
 )
-HOST = [
-    {"match": "podman --version", "out": "podman version 4.3.1\n"},
-    {"match": "podman info *", "out": "true v1 cgroupfs\n"},
-]
 PROFILE_DUMP = """\
 # Empty arrays are valid profile values; expand them without nounset.
 set +u
@@ -74,10 +76,20 @@ def removal(kind, resources):
     return " ".join(["podman", kind, "rm", "-f", *grace, resources])
 
 
+def alive(pid):
+    """Return whether PID is a live (not zombie) process."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
 class EngineCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
-        temporary = tempfile.TemporaryDirectory(prefix="verify-runtime-")
+        # A space in every fixture path covers checkouts and TMPDIR with spaces.
+        temporary = tempfile.TemporaryDirectory(prefix="verify runtime-")
         self.addCleanup(temporary.cleanup)
         self.tmp = Path(temporary.name)
         self.bin = self.tmp / "bin"
@@ -88,20 +100,40 @@ class EngineCase(unittest.TestCase):
             path.chmod(stat.S_IRWXU)
         self.log = self.tmp / "engine.log"
         self.rules = self.tmp / "rules.json"
-        self.lock = self.tmp / "verify.lock"
+        self.store = self.tmp / "rootless store"
+        self.store.mkdir()
+        self.scratch = self.tmp / "tmp dir"
+        self.scratch.mkdir()
+
+    def host(self):
+        return [
+            {"match": "podman --version", "out": "podman version 4.3.1\n"},
+            {"match": "podman unshare true"},
+            {
+                "match": "podman info *",
+                "out": f"true false false v1 cgroupfs {self.store}\n",
+            },
+        ]
 
     def harness(
-        self, body, runtime="podman", profile="podman_profile_verify", rules=()
+        self,
+        body,
+        runtime="podman",
+        profile="podman_profile_verify",
+        rules=(),
+        root=ROOT,
+        env=None,
     ):
         """Run BODY after the entrypoint prologue; return the completed process."""
-        self.rules.write_text(json.dumps([*rules, *HOST]))
+        self.rules.write_text(json.dumps([*rules, *self.host()]))
         Path(f"{self.rules}.used").unlink(missing_ok=True)
         prologue = textwrap.dedent(
             f"""\
             set -euo pipefail
-            ROOT={ROOT}
+            ROOT=$VERIFY_TEST_ROOT
+            cd "$ROOT"
             export FAKE_PGID=$$
-            source "$ROOT/scripts/lib/runtime.sh"
+            source "$VERIFY_TEST_LIB"
             runtime_select
             VERIFY_PROJECT_NAME=proj
             VERIFY_IMAGE_TAG=tag
@@ -110,18 +142,23 @@ class EngineCase(unittest.TestCase):
             {profile}
             """
         )
-        env = {
+        environment = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TMPDIR": str(self.scratch),
             "VERIFY_RUNTIME": runtime,
-            "VERIFY_PODMAN_LOCK": str(self.lock),
+            "VERIFY_TEST_ROOT": str(root),
+            "VERIFY_TEST_LIB": str(LIB),
             "FAKE_LOG": str(self.log),
             "FAKE_RULES": str(self.rules),
+            "FAKE_STORE": str(self.store),
         }
-        env.pop("POSTGRES_PASSWORD", None)
+        for name in ("POSTGRES_PASSWORD", "CONTAINER_HOST", "CONTAINER_CONNECTION"):
+            environment.pop(name, None)
+        environment.update(env or {})
         return subprocess.run(
             ["bash", "-c", prologue + textwrap.dedent(body)],
-            env=env,
+            env=environment,
             capture_output=True,
             text=True,
             timeout=60,
@@ -137,32 +174,47 @@ class EngineCase(unittest.TestCase):
     def commands(self):
         return [" ".join(call["argv"]) for call in self.calls()]
 
+    def profile(self, name, **kwargs):
+        output = self.harness(PROFILE_DUMP, profile=name, **kwargs).stdout
+        values = {}
+        for group in output.split("PROFILE\n", 1)[1].split("\1\0")[:-1]:
+            name, *items = group.split("\0")[:-1]
+            values[name] = items
+        return values
+
+    def assert_no_residue(self):
+        """No engine process outlives the run and TMPDIR is left empty."""
+        self.assertFalse([call for call in self.calls() if alive(call["pid"])])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
 
 class RuntimeSelectionTest(unittest.TestCase):
-    """Entry points reject an invalid engine before any other work."""
+    """Entry points reject an invalid or non-local engine before any other work."""
 
-    def run_entrypoint(self, entrypoint, value, podman=""):
-        with tempfile.TemporaryDirectory(prefix="verify-select-") as tmp:
+    def run_entrypoint(self, entrypoint, value, podman="", env=None):
+        with tempfile.TemporaryDirectory(prefix="verify select-") as tmp:
             stub_bin = Path(tmp)
-            log = stub_bin / "calls.log"
+            log = shlex.quote(str(stub_bin / "calls.log"))
             for tool in ("docker", "podman", "python3", "chmod", "git"):
                 stub = stub_bin / tool
                 body = podman if tool == "podman" else ""
-                stub.write_text(
-                    f'#!/bin/sh\n{body}\necho "{tool} $*" >> "{log}"\nexit 99\n'
-                )
+                stub.write_text(f'#!/bin/sh\n{body}\necho "{tool} $*" >> {log}\nexit 99\n')
                 stub.chmod(stat.S_IRWXU)
-            env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
-            env["VERIFY_RUNTIME"] = value
+            environment = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+            for name in ("CONTAINER_HOST", "CONTAINER_CONNECTION"):
+                environment.pop(name, None)
+            environment.update(env or {})
+            environment["VERIFY_RUNTIME"] = value
             result = subprocess.run(
                 [str(ROOT / "scripts" / entrypoint)],
-                env=env,
+                env=environment,
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False,
             )
-            return result, log.read_text() if log.exists() else ""
+            calls = stub_bin / "calls.log"
+            return result, calls.read_text() if calls.exists() else ""
 
     def test_invalid_selection_is_rejected_by_both_entrypoints(self):
         for entrypoint in ("verify", "verify-oca-document-page"):
@@ -173,21 +225,73 @@ class RuntimeSelectionTest(unittest.TestCase):
                     self.assertIn("Unsupported VERIFY_RUNTIME", result.stderr)
                     self.assertEqual(calls, "")
 
-    def test_podman_requires_native_rootless_cli(self):
+    def test_podman_requires_local_native_rootless_cli(self):
+        version = '--version) echo "podman version 4.3.1"; exit 0;;'
+        local = "unshare) exit 0;;"
         cases = {
-            "shim": 'case "$1" in --version) echo "Docker version 29"; exit 0;; esac',
-            "rootful": 'case "$1" in --version) echo "podman version 4.3.1"; exit 0;;'
-            ' info) echo "false v2 systemd"; exit 0;; esac',
+            "shim": ({}, 'case "$1" in --version) echo "Docker version 29"; exit 0;; esac'),
+            "remote client": (
+                {},
+                f'case "$1" in {version} unshare) echo "cannot use command'
+                ' with the remote podman client" >&2; exit 125;; esac',
+            ),
+            "rootful": (
+                {},
+                f'case "$1" in {version} unshare) echo "please use unshare'
+                ' with rootless" >&2; exit 125;; esac',
+            ),
+            "rootful info": (
+                {},
+                f'case "$1" in {version} {local}'
+                ' info) echo "false false false v2 systemd /store"; exit 0;; esac',
+            ),
+            "remote info": (
+                {},
+                f'case "$1" in {version} {local}'
+                ' info) echo "true true false v2 systemd /store"; exit 0;; esac',
+            ),
+            "CONTAINER_HOST": ({"CONTAINER_HOST": "ssh://example.invalid"}, ""),
+            "CONTAINER_CONNECTION": ({"CONTAINER_CONNECTION": ""}, ""),
         }
         for entrypoint in ("verify", "verify-oca-document-page"):
-            for name, podman in cases.items():
+            for name, (env, podman) in cases.items():
                 with self.subTest(entrypoint=entrypoint, case=name):
-                    result, calls = self.run_entrypoint(entrypoint, "podman", podman)
+                    result, calls = self.run_entrypoint(
+                        entrypoint, "podman", podman, env
+                    )
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertEqual(calls, "")
 
 
 class PodmanLifecycleTest(EngineCase):
+    def test_remote_or_rootful_engine_is_refused_before_project_state(self):
+        cases = {
+            "remote client": [{"match": "podman unshare true", "rc": 125}],
+            "remote info": [
+                {
+                    "match": "podman info *",
+                    "out": f"true true false v1 cgroupfs {self.store}\n",
+                }
+            ],
+        }
+        for name, rules in cases.items():
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                result = self.harness("runtime_begin\n", rules=rules)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                commands = self.commands()
+                self.assertEqual(commands[:2], ["podman --version", "podman unshare true"])
+                self.assertFalse(
+                    [c for c in commands if c.split()[1] not in ("--version", "unshare", "info")]
+                )
+        self.log.unlink(missing_ok=True)
+        configured = self.harness(
+            "runtime_begin\n", env={"CONTAINER_HOST": "ssh://example.invalid"}
+        )
+        self.assertEqual(configured.returncode, 2, configured.stderr)
+        self.assertIn("unset CONTAINER_HOST", configured.stderr)
+        self.assertEqual(self.commands(), [])
+
     def test_owned_teardown_removes_only_project_resources(self):
         result = self.harness(
             "runtime_begin\n",
@@ -228,6 +332,7 @@ class PodmanLifecycleTest(EngineCase):
         )
         self.assertIn("Verification teardown complete: proj", result.stderr)
         self.assertFalse(any(call["lock"] for call in self.calls()))
+        self.assert_no_residue()
 
     def test_teardown_preserves_failure_and_reports_leaks(self):
         failed = self.harness("runtime_begin\nexit 7\n")
@@ -238,6 +343,7 @@ class PodmanLifecycleTest(EngineCase):
         )
         self.assertEqual(leaking.returncode, 1, leaking.stderr)
         self.assertIn("container resources remain for proj", leaking.stderr)
+        self.assertIn(RUNBOOK, leaking.stderr)
         unreadable = self.harness(
             "runtime_begin\n",
             rules=[{"match": f"podman network ls -q --filter {OWNER}", "rc": 125}],
@@ -275,12 +381,74 @@ class PodmanLifecycleTest(EngineCase):
         self.assertIn("Verification teardown complete: proj", result.stderr)
         self.assertIn("Stop signal received during teardown", result.stderr)
 
+    def test_term_during_teardown_inventory_does_not_skip_removal(self):
+        for kind, listing in (
+            ("container", f"podman ps -aq --filter {OWNER}"),
+            ("volume", f"podman volume ls -q --filter {OWNER}"),
+            ("network", f"podman network ls -q --filter {OWNER}"),
+        ):
+            with self.subTest(kind):
+                self.log.unlink(missing_ok=True)
+                result = self.harness(
+                    "runtime_begin\n",
+                    rules=[
+                        {
+                            "match": listing,
+                            "out": "r1\n",
+                            "uses": 1,
+                            "signal_group": True,
+                        }
+                    ],
+                )
+                self.assertEqual(result.returncode, 143, result.stderr)
+                commands = self.commands()
+                self.assertIn(removal(kind, "r1"), commands)
+                # Every final absence check still runs after the removal.
+                final = [
+                    f"podman ps -aq --filter {OWNER}",
+                    f"podman volume ls -q --filter {OWNER}",
+                    f"podman network ls -q --filter {OWNER}",
+                ]
+                self.assertEqual(commands[-3:], final)
+                self.assertIn("Verification teardown complete: proj", result.stderr)
+                self.assertIn("Stop signal received during teardown", result.stderr)
+                self.assert_no_residue()
+
+    def test_hung_teardown_is_bounded_and_fails(self):
+        started = time.monotonic()
+        result = self.harness(
+            "runtime_begin\n",
+            rules=[
+                {"match": f"podman ps -aq --filter {OWNER}", "out": "c1\n", "uses": 1},
+                {"match": removal("container", "c1"), "sleep": 40},
+            ],
+            env={"VERIFY_TEARDOWN_SECONDS": "2"},
+        )
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("teardown exceeded 2s", result.stderr)
+        self.assertIn("Verification teardown failed", result.stderr)
+        self.assertIn(RUNBOOK, result.stderr)
+        self.assert_no_residue()
+
     def test_overlap_and_survivors_refuse_before_project_creation(self):
-        with self.lock.open("a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            overlap = self.harness("runtime_begin\n")
-        self.assertEqual(overlap.returncode, 75, overlap.stderr)
-        self.assertIn("refusing to overlap", overlap.stderr)
+        holder = os.open(self.store, os.O_RDONLY)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        # Another runtime directory or lock path does not split the store lock.
+        elsewhere = {
+            "XDG_RUNTIME_DIR": str(self.tmp),
+            "VERIFY_PODMAN_LOCK": str(self.tmp / "other.lock"),
+        }
+        for env in ({}, elsewhere):
+            with self.subTest(env=sorted(env)):
+                self.log.unlink(missing_ok=True)
+                overlap = self.harness("runtime_begin\n", env=env)
+                self.assertEqual(overlap.returncode, 75, overlap.stderr)
+                self.assertIn("refusing to overlap", overlap.stderr)
+                # Refused after the local host check, before any inventory.
+                self.assertEqual(self.commands()[-1].split()[1], "info")
+        fcntl.flock(holder, fcntl.LOCK_UN)
         for rule in (
             {"match": f"podman volume ls -q --filter {SURVIVOR}", "out": "other\n"},
             {"match": f"podman ps -aq --filter {SURVIVOR}", "rc": 125},
@@ -292,6 +460,14 @@ class PodmanLifecycleTest(EngineCase):
                 commands = self.commands()
                 self.assertFalse(any("create" in command for command in commands))
                 self.assertFalse(any(" rm " in command for command in commands))
+
+    def test_survivor_refusal_points_to_the_runbook(self):
+        refused = self.harness(
+            "runtime_begin\n",
+            rules=[{"match": f"podman ps -aq --filter {SURVIVOR}", "out": "other\n"}],
+        )
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.assertIn(f"{RUNBOOK} (Survivors)", refused.stderr)
 
     def test_bounded_readiness_requires_tcp_query(self):
         running = {"match": "podman inspect *", "out": "running\n"}
@@ -318,6 +494,25 @@ class PodmanLifecycleTest(EngineCase):
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         self.assertIn("stopped before readiness", stopped.stderr)
 
+    def test_readiness_success_after_the_deadline_is_a_timeout(self):
+        started = time.monotonic()
+        late = self.harness(
+            "VERIFY_DB_READY_SECONDS=1 podman_wait_for_db\n",
+            rules=[
+                {"match": "podman inspect *", "out": "running\n"},
+                {
+                    "match": "podman exec --env PGPASSWORD=odoo proj-db psql -h db *",
+                    "out": "1\n",
+                    "sleep": 3,
+                },
+            ],
+        )
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(late.returncode, 1, late.stderr)
+        self.assertNotIn("ready after", late.stdout)
+        self.assertIn("not ready within 1s", late.stderr)
+        self.assert_no_residue()
+
     def test_build_runs_by_built_id_from_qualified_base(self):
         cases = {
             "podman_profile_verify": "docker.io/library/odoo:19.0",
@@ -340,6 +535,7 @@ class PodmanLifecycleTest(EngineCase):
             "runtime_build_odoo\n", rules=[{"match": "podman build *", "rc": 125}]
         )
         self.assertEqual(failed.returncode, 125, failed.stderr)
+        self.assert_no_residue()
 
     def test_odoo_runs_are_isolated_and_replace_the_addons_mount(self):
         result = self.harness(
@@ -365,6 +561,39 @@ class PodmanLifecycleTest(EngineCase):
         self.assertFalse(PUBLISH & set(options))
         self.assertNotIn("--interactive", plain)
         self.assertIn(f"{ROOT}/addons:/mnt/extra-addons:ro", plain)
+
+    def test_checkout_path_with_spaces_stays_one_argument(self):
+        root = self.tmp / "review checkout"
+        root.mkdir()
+        result = self.harness(
+            "RUNTIME_ODOO_IMAGE=sha256:built\nruntime_odoo -- odoo --stop-after-init\n",
+            root=root,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self.calls()[-1]["argv"]
+        for mount in (
+            f"{root}/config/odoo.conf:/etc/odoo/odoo.conf:ro",
+            f"{root}/scripts/probes:/mnt/probes:ro",
+            f"{root}/addons:/mnt/extra-addons:ro",
+        ):
+            self.assertIn(mount, argv)
+
+    def test_native_password_comes_from_the_exported_environment_only(self):
+        root = self.tmp / "checkout"
+        root.mkdir()
+        marker = self.tmp / "sourced"
+        (root / ".env").write_text(
+            f"POSTGRES_PASSWORD=from-dotenv\ntouch {shlex.quote(str(marker))}\n"
+        )
+        default = self.profile("podman_profile_verify", root=root)
+        self.assertEqual(default["PODMAN_DB_PASSWORD"], ["odoo"])
+        exported = self.profile(
+            "podman_profile_verify",
+            root=root,
+            env={"POSTGRES_PASSWORD": "exported"},
+        )
+        self.assertEqual(exported["PODMAN_DB_PASSWORD"], ["exported"])
+        self.assertFalse(marker.exists())
 
 
 class DockerLifecycleTest(EngineCase):
@@ -398,14 +627,18 @@ class DockerLifecycleTest(EngineCase):
         self.assertEqual(result.returncode, 143, result.stderr)
         filter_ = "label=com.docker.compose.project=proj"
         self.assertEqual(
-            self.commands()[-3:],
+            self.commands(),
             [
+                "docker compose -p proj -f compose.oca-document-page.yaml"
+                " down --volumes --remove-orphans",
                 f"docker container ls -aq --filter {filter_}",
                 f"docker volume ls -q --filter {filter_}",
                 f"docker network ls -q --filter {filter_}",
             ],
         )
         self.assertIn("Verification teardown complete: proj", result.stderr)
+        self.assertNotIn(RUNBOOK, result.stderr)
+        self.assert_no_residue()
 
 
 class HelperTest(EngineCase):
@@ -425,12 +658,12 @@ class HelperTest(EngineCase):
         )
 
     def test_unreadable_inputs_fail_closed(self):
-        tree = self.tmp / "tree"
+        tree = self.tmp / "input tree"
         addon = tree / "addon"
         addon.mkdir(parents=True)
         source = addon / "models.py"
         source.write_text("VALUE = 1\n")
-        guard = f"runtime_require_public_inputs {tree}\n"
+        guard = f"runtime_require_public_inputs {shlex.quote(str(tree))}\n"
         for path, mode in ((source, 0o640), (addon, 0o750)):
             with self.subTest(path=path.name):
                 # Fixture modes must not depend on the caller umask.
@@ -471,14 +704,6 @@ class ComposeContractTest(EngineCase):
             env={**os.environ, "VERIFY_IMAGE_TAG": "tag", "POSTGRES_PASSWORD": "odoo"},
         )
         return json.loads(output)["services"]
-
-    def profile(self, name):
-        output = self.harness(PROFILE_DUMP, profile=name).stdout
-        values = {}
-        for group in output.split("PROFILE\n", 1)[1].split("\1\0")[:-1]:
-            name, *items = group.split("\0")[:-1]
-            values[name] = items
-        return values
 
     @staticmethod
     def mounts(options):

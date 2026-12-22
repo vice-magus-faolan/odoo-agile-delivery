@@ -420,6 +420,8 @@ class HelperTest(EngineCase):
         guard = f"runtime_require_public_inputs {tree}\n"
         for path, mode in ((source, 0o640), (addon, 0o750)):
             with self.subTest(path=path.name):
+                # Fixture modes must not depend on the caller umask.
+                tree.chmod(0o755)
                 addon.chmod(0o755)
                 source.chmod(0o644)
                 path.chmod(mode)

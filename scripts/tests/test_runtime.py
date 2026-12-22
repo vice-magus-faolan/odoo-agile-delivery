@@ -70,7 +70,8 @@ done
 
 def removal(kind, resources):
     """Return the expected Podman removal of owned resources of one kind."""
-    return " ".join(["podman", kind, "rm", "-f", resources])
+    grace = ["--time", "60"] if kind == "container" else []
+    return " ".join(["podman", kind, "rm", "-f", *grace, resources])
 
 
 class EngineCase(unittest.TestCase):
@@ -243,6 +244,18 @@ class PodmanLifecycleTest(EngineCase):
         )
         self.assertEqual(unreadable.returncode, 1, unreadable.stderr)
         self.assertIn("network absence query failed", unreadable.stderr)
+
+    def test_failed_container_removal_is_not_hidden_by_empty_inventory(self):
+        result = self.harness(
+            "runtime_begin\n",
+            rules=[
+                {"match": f"podman ps -aq --filter {OWNER}", "out": "c1\n", "uses": 1},
+                {"match": removal("container", "c1"), "rc": 125},
+            ],
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Verification teardown failed", result.stderr)
+        self.assertNotIn("resources remain", result.stderr)
 
     def test_term_during_teardown_is_honored_after_removal(self):
         result = self.harness(

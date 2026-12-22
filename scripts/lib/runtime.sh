@@ -315,7 +315,7 @@ runtime_odoo() {
 # volumes and network they used.
 podman_remove_project() {
     local kind failed=0 listed
-    local -a resources
+    local -a resources grace
     for kind in container volume network; do
         if ! listed=$(podman_inventory "$kind" "$VERIFY_PROJECT_LABEL=$VERIFY_PROJECT_NAME"); then
             failed=1
@@ -323,7 +323,10 @@ podman_remove_project() {
         fi
         mapfile -t resources <<< "$listed"
         if [[ -n ${resources[0]} ]]; then
-            runtime_isolated podman "$kind" rm -f "${resources[@]}" >/dev/null || failed=1
+            # PostgreSQL may need more than the default 10s for its final checkpoint.
+            grace=()
+            if [[ $kind == container ]]; then grace=(--time 60); fi
+            runtime_isolated podman "$kind" rm -f "${grace[@]}" "${resources[@]}" >/dev/null || failed=1
         fi
     done
     return "$failed"

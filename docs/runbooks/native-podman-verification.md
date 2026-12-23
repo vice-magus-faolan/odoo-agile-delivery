@@ -41,8 +41,10 @@ The Podman settings mirror `compose.yaml` with `compose.verify.yaml` and
 `compose.oca-document-page.yaml`. `scripts/tests/test_runtime.py` compares them with the
 resolved Compose configuration wherever Docker Compose is installed, including CI:
 
-- each run owns a fresh project; its network, named volumes and containers carry the
-  label `odoo-agile-delivery.verify.project=<project>`;
+- each run owns a fresh project, named from the checkout, the start time in nanoseconds
+  and the process ID, so a delayed teardown can never target a later run; its network,
+  named volumes and containers carry the label
+  `odoo-agile-delivery.verify.project=<project>`;
 - the network is internal: the database is reachable as `db`, there is no external route
   and no Odoo run publishes a host port;
 - `./scripts/verify` runs Odoo with a read-only root filesystem, a `/tmp` tmpfs and
@@ -61,7 +63,8 @@ assume. It instead waits for the database with the Compose healthcheck command p
 real TCP query through the internal `db` alias, within `VERIFY_DB_READY_SECONDS`
 (default 180), measured in whole seconds. Each check is bounded by the time left, and a
 check that succeeds at or after the deadline counts as a timeout. A stopped database or
-an expired deadline fails the run.
+an expired deadline fails the run. The database's last log lines are shown only if the
+engine returns them within 5 seconds, so stalled logs cannot hold up teardown.
 
 ## Database password
 
@@ -114,10 +117,11 @@ is killed.
 
 ### Survivors
 
-A survivor means that a teardown did not finish: it failed or exceeded its deadline, its
-guardian was killed, or the host failed. Recover it as the same account and under the
-same lock, so that no verifier can be running or start while you work. Read the store
-path exactly as the verifiers do; they print it, shell-quoted, when they take the lock:
+A survivor means that a teardown did not finish (it failed or exceeded its deadline, its
+guardian was killed, or the host failed) or that a killed run was still creating a
+resource (see Limitations). Recover it as the same account and under the same lock, so
+that no verifier can be running or start while you work. Read the store path exactly as
+the verifiers do; they print it, shell-quoted, when they take the lock:
 
 ```bash
 podman unshare true  # fails unless this CLI is the local rootless engine
@@ -175,3 +179,10 @@ Docker Compose projects.
 - Prior-source trees and build temporary files use `TMPDIR`; point it at a filesystem
   with enough space.
 - The Compose contract test is skipped where Docker Compose is not installed.
+- If the teardown guardian fails to start or is killed, nothing removes the project. The
+  run then reports a failed teardown and never exits 0; under Podman the next run
+  refuses to start until the resources are recovered.
+- If the verifier is killed with `SIGKILL` while an engine command is creating a
+  resource, that command can outlive the guardian's final checks and leave the resource
+  behind. The next Podman run refuses to start until it is recovered. Docker Compose
+  runs have no such check; look for the `com.docker.compose.project` label instead.

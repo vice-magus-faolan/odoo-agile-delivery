@@ -121,13 +121,15 @@ runtime_podman() {
     fi
 }
 
+# runtime_podman_bounded SECONDS ARGS...: TERM podman after SECONDS (never 0,
+# which means no limit) and KILL it 2s later if it is still there.
 runtime_podman_bounded() {
     local seconds=$1
     shift
     if [[ -n ${VERIFY_LOCK_FD:-} ]]; then
-        timeout "$seconds" podman "$@" {VERIFY_LOCK_FD}>&-
+        timeout -k 2 "$seconds" podman "$@" {VERIFY_LOCK_FD}>&-
     else
-        timeout "$seconds" podman "$@"
+        timeout -k 2 "$seconds" podman "$@"
     fi
 }
 
@@ -377,7 +379,7 @@ podman_wait_for_db() {
         fi
         if [[ $state != running ]]; then
             printf 'Podman database container stopped before readiness (%s).\n' "$state" >&2
-            runtime_podman logs --tail 50 "$container" >&2 || true
+            podman_db_logs "$container"
             return 1
         fi
         if podman_db_ready "$container" "$deadline" && (( SECONDS < deadline )); then
@@ -388,8 +390,15 @@ podman_wait_for_db() {
         sleep "$seconds"
     done
     printf 'Podman database was not ready within %ss.\n' "$limit" >&2
-    runtime_podman logs --tail 50 "$container" >&2 || true
+    podman_db_logs "$container"
     return 1
+}
+
+# Show the last database log lines before teardown removes them. They are
+# optional: a stalled engine must not hold up teardown or the store lock, so
+# they get a short bound of their own, as no readiness time may be left.
+podman_db_logs() {
+    runtime_podman_bounded 5 logs --tail 50 "$1" >&2 || true
 }
 
 # podman_remaining DEADLINE CAP: print whole seconds left before DEADLINE, at

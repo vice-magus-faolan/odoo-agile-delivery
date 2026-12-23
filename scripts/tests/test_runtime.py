@@ -1,6 +1,7 @@
 """Exercise the verifier engine boundary with recording fake engines."""
 
 import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -8,6 +9,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -44,6 +46,7 @@ FAKE_ENGINE = textwrap.dedent(
         for fd in os.listdir("/proc/self/fd")
     )
     record = {"argv": [name, *args], "lock": bool(inherited), "pid": os.getpid()}
+    record["tag"] = os.environ.get("VERIFY_IMAGE_TAG")
     with open(os.environ["FAKE_LOG"], "a") as log:
         log.write(json.dumps(record) + "\\n")
     state_path = os.environ["FAKE_RULES"] + ".used"
@@ -54,8 +57,13 @@ FAKE_ENGINE = textwrap.dedent(
             continue
         if rule.get("uses") and used.get(key, 0) >= rule["uses"]:
             continue
+        if not os.path.exists(rule.get("needs", "/")):
+            continue
         used[key] = used.get(key, 0) + 1
-        json.dump(used, open(state_path, "w"))
+        # Replace the state whole: engines of two runs can overlap.
+        update = f"{state_path}.{os.getpid()}"
+        json.dump(used, open(update, "w"))
+        os.replace(update, state_path)
         if rule.get("iid"):
             with open(args[args.index("--iidfile") + 1], "w") as iid:
                 iid.write(rule["iid"])
@@ -74,6 +82,24 @@ FAKE_ENGINE = textwrap.dedent(
             stop = getattr(signal, stop) if isinstance(stop, str) else signal.SIGTERM
             os.killpg(int(os.environ["FAKE_PGID"]), stop)
             time.sleep(0.5)
+        if rule.get("kill_parent"):
+            os.kill(os.getppid(), signal.SIGKILL)
+        if rule.get("touch"):
+            open(rule["touch"], "w").close()
+        if rule.get("await"):
+            deadline = time.monotonic() + 30
+            while not os.path.exists(rule["await"]):
+                if time.monotonic() > deadline:
+                    sys.exit("fake engine: never saw " + rule["await"])
+                time.sleep(0.05)
+        if rule.get("late"):
+            # Take effect only once teardown has ended and released the store.
+            probe = os.open(store, os.O_RDONLY)
+            fcntl.flock(probe, fcntl.LOCK_EX)
+            os.close(probe)
+            open(rule["late"], "w").close()
+        if rule.get("ignore_term"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(rule.get("sleep", 0))
         sys.stdout.write(rule.get("out", ""))
         sys.exit(rule.get("rc", 0))
@@ -164,6 +190,10 @@ class EngineCase(unittest.TestCase):
             {profile}
             """
         )
+        return self.run_bash(prologue + textwrap.dedent(body), runtime, root, env)
+
+    def run_bash(self, script, runtime, root, env=None, args=()):
+        """Run SCRIPT in its own session with the fake engines first on PATH."""
         environment = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
@@ -184,7 +214,7 @@ class EngineCase(unittest.TestCase):
             environment.pop(name, None)
         environment.update(env or {})
         return subprocess.run(
-            ["bash", "-c", prologue + textwrap.dedent(body)],
+            ["bash", "-c", script, *args],
             env=environment,
             capture_output=True,
             text=True,
@@ -620,6 +650,55 @@ class PodmanLifecycleTest(EngineCase):
         self.assertFalse(any(call["lock"] for call in self.calls()))
         self.assert_no_residue()
 
+    def test_create_outliving_a_killed_run_is_refused_by_the_next(self):
+        """Known limit: a create in flight at SIGKILL can finish after teardown."""
+        late = str(self.tmp / "late network")
+        rules = [
+            {"match": "podman network create *", "kill_parent": True, "late": late},
+            {
+                "match": f"podman network ls -q --filter {SURVIVOR}*",
+                "out": "late\n",
+                "needs": late,
+            },
+        ]
+        killed = self.harness("runtime_begin\n", rules=rules)
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+        # Teardown ended with nothing to remove before the network appeared.
+        commands = self.commands()
+        self.assertEqual(commands[-3:], INVENTORIES)
+        self.assertFalse(any(" rm " in command for command in commands))
+        self.assertTrue(Path(late).exists())
+        self.assert_no_residue()
+        self.log.unlink()
+        refused = self.harness("runtime_begin\n", rules=rules)
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.assertIn(f"{RUNBOOK} (Survivors)", refused.stderr)
+        commands = self.commands()
+        self.assertFalse(any("create" in command for command in commands))
+        self.assertFalse(any(" rm " in command for command in commands))
+
+    def test_lost_guardian_fails_the_run_without_claiming_teardown(self):
+        """Known limit: without its guardian a run cannot remove its project."""
+        broken = self.tmp / "broken runtime.sh"
+        broken.write_text("sleep 0.2\nreturn 1\n")
+        begin = "runtime_begin\n"
+        cases = {
+            "startup failure": f"RUNTIME_LIB={shlex.quote(str(broken))}\n{begin}",
+            "killed later": f'{begin}kill -KILL "$VERIFY_GUARD_CHILD"\n',
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                result = self.harness(body, rules=self.owned())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Verification teardown failed", result.stderr)
+                self.assertIn(RUNBOOK, result.stderr)
+                self.assertNotIn("teardown complete", result.stderr)
+                commands = self.commands()
+                self.assertTrue(any("create" in command for command in commands))
+                self.assertFalse(any(" rm " in command for command in commands))
+                self.assert_no_residue()
+
     def test_hung_teardown_is_bounded_and_fails(self):
         started = time.monotonic()
         result = self.harness(
@@ -764,6 +843,34 @@ class PodmanLifecycleTest(EngineCase):
         self.assertIn("not ready within 1s", late.stderr)
         self.assert_no_residue()
 
+    def test_stalled_database_logs_do_not_hold_up_teardown(self):
+        cases = {
+            "stopped before readiness": ("exited", {}),
+            # No readiness time is left, and the engine ignores TERM.
+            "not ready within 2s": ("running", {"ignore_term": True}),
+        }
+        for message, (state, stall) in cases.items():
+            with self.subTest(message):
+                self.log.unlink(missing_ok=True)
+                started = time.monotonic()
+                result = self.harness(
+                    "runtime_begin\nVERIFY_DB_READY_SECONDS=2 podman_wait_for_db\n",
+                    rules=[
+                        *self.owned(),
+                        {"match": "podman inspect *", "out": f"{state}\n"},
+                        {"match": "podman logs *", "sleep": 40, **stall},
+                    ],
+                )
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                logs = "podman logs --tail 50 proj-db"
+                self.assertEqual(self.commands().count(logs), 1)
+                self.assert_one_teardown()
+                self.assertIn("Verification teardown complete: proj", result.stderr)
+                self.assertFalse(any(call["lock"] for call in self.calls()))
+                self.assert_no_residue()
+
     def test_build_runs_by_built_id_from_qualified_base(self):
         cases = {
             "podman_profile_verify": "docker.io/library/odoo:19.0",
@@ -890,6 +997,84 @@ class DockerLifecycleTest(EngineCase):
         self.assertIn("Verification teardown complete: proj", result.stderr)
         self.assertNotIn(RUNBOOK, result.stderr)
         self.assert_no_residue()
+
+
+class ProjectIdentityTest(EngineCase):
+    """Real entrypoints never share a project, even with one basename and PID."""
+
+    def checkout(self):
+        """Copy the entrypoints to a minimal checkout and stub their Python steps."""
+        root = self.tmp / "Same Checkout"
+        for name in ("scripts/lib", "scripts/probes", "config", "addons"):
+            (root / name).mkdir(parents=True)
+        for name in ("verify", "verify-oca-document-page", "lib/runtime.sh"):
+            shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
+        (root / "config" / "odoo.conf").touch()
+        stub = self.bin / "python3"
+        stub.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            "*/ci_selection.py) printf '%s\\n' full addon addon reason ;;\n"
+            "-m) ;;\n"
+            f'*) exec {shlex.quote(sys.executable)} "$@" ;;\nesac\n'
+        )
+        stub.chmod(stat.S_IRWXU)
+        return root
+
+    def test_delayed_cleanup_never_targets_a_successor(self):
+        root = self.checkout()
+        for entrypoint, prefix in (
+            ("verify", "odoo-agile-verify"),
+            ("verify-oca-document-page", "odoo-agile-oca-verify"),
+        ):
+            with self.subTest(entrypoint):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.rules}.used").unlink(missing_ok=True)
+                live = str(self.tmp / f"{entrypoint} successor live")
+                cleaned = str(self.tmp / f"{entrypoint} predecessor cleaned")
+                build = "docker compose * build odoo"
+                rules = [
+                    # The first run is killed. Its cleanup waits until the second
+                    # run is live, which then outlasts that whole cleanup.
+                    {"match": build, "uses": 1, "kill_parent": True},
+                    {"match": build, "touch": live, "await": cleaned, "rc": 7},
+                    {"match": "docker compose * down *", "await": live},
+                    {"match": "docker network ls *", "touch": cleaned},
+                ]
+                self.rules.write_text(json.dumps(rules))
+                # $$ is the same in both subshells, as if the PID were reused.
+                result = self.run_bash(
+                    '(source "$0")\n(source "$0")\n',
+                    "docker",
+                    root,
+                    args=[str(root / "scripts" / entrypoint)],
+                )
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assert_separate_projects(root, prefix)
+                self.assert_no_residue()
+
+    def assert_separate_projects(self, root, prefix):
+        """Two builds share an image tag; each cleanup names only its own project."""
+        commands = self.commands()
+        builds = [c for c in self.calls() if c["argv"][-2:] == ["build", "odoo"]]
+        first, second = (c["argv"][c["argv"].index("-p") + 1] for c in builds)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.rsplit("-", 1)[1], second.rsplit("-", 1)[1])
+        tag = hashlib.sha256(str(root).encode()).hexdigest()
+        self.assertEqual([c["tag"] for c in builds], [tag, tag])
+        self.assertEqual(sum(" down " in command for command in commands), 2)
+        for name, call in zip((first, second), builds, strict=True):
+            self.assertRegex(name, rf"^{prefix}-same-checkout-\d+-\d+$")
+            compose = " ".join(call["argv"][:-2])
+            label = f"label=com.docker.compose.project={name}"
+            self.assertEqual(
+                [command for command in commands if name in command][-4:],
+                [
+                    f"{compose} down --volumes --remove-orphans",
+                    f"docker container ls -aq --filter {label}",
+                    f"docker volume ls -q --filter {label}",
+                    f"docker network ls -q --filter {label}",
+                ],
+            )
 
 
 class HelperTest(EngineCase):

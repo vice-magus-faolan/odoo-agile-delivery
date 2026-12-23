@@ -7,7 +7,9 @@ source "$ROOT/scripts/lib/runtime.sh"
 runtime_select
 WORKTREE_NAMESPACE=$(printf '%s' "$(basename "$ROOT")" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')
 # Always own a disposable project; never adopt an inherited development stack.
-COMPOSE_PROJECT_NAME="odoo-agile-verify-${WORKTREE_NAMESPACE%-}-$$"
+# Process IDs recur and teardown can outlive its run, so the start time keeps a
+# delayed cleanup from ever matching a successor.
+COMPOSE_PROJECT_NAME="odoo-agile-verify-${WORKTREE_NAMESPACE%-}-$(date +%s%N)-$$"
 export COMPOSE_PROJECT_NAME
 VERIFY_PROJECT_NAME=$COMPOSE_PROJECT_NAME
 # Reuse one image tag per checkout, independently of disposable run projects.

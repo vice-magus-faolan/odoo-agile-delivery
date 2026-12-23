@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import shlex
@@ -28,6 +29,15 @@ INVENTORIES = [
     f"podman ps -aq --filter {OWNER}",
     f"podman volume ls -q --filter {OWNER}",
     f"podman network ls -q --filter {OWNER}",
+]
+# The complete Docker Compose teardown of this project, in order.
+COMPOSE_OWNER = "label=com.docker.compose.project=proj"
+COMPOSE_TEARDOWN = [
+    "docker compose -p proj -f compose.oca-document-page.yaml"
+    " down --volumes --remove-orphans",
+    f"docker container ls -aq --filter {COMPOSE_OWNER}",
+    f"docker volume ls -q --filter {COMPOSE_OWNER}",
+    f"docker network ls -q --filter {COMPOSE_OWNER}",
 ]
 # A stop sent from this process is only trapped where SIGINT was not ignored
 # when the test started, as it is for a background job of a non-interactive shell.
@@ -678,26 +688,18 @@ class PodmanLifecycleTest(EngineCase):
         self.assertFalse(any(" rm " in command for command in commands))
 
     def test_lost_guardian_fails_the_run_without_claiming_teardown(self):
-        """Known limit: without its guardian a run cannot remove its project."""
-        broken = self.tmp / "broken runtime.sh"
-        broken.write_text("sleep 0.2\nreturn 1\n")
-        begin = "runtime_begin\n"
-        cases = {
-            "startup failure": f"RUNTIME_LIB={shlex.quote(str(broken))}\n{begin}",
-            "killed later": f'{begin}kill -KILL "$VERIFY_GUARD_CHILD"\n',
-        }
-        for name, body in cases.items():
-            with self.subTest(name):
-                self.log.unlink(missing_ok=True)
-                result = self.harness(body, rules=self.owned())
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("Verification teardown failed", result.stderr)
-                self.assertIn(RUNBOOK, result.stderr)
-                self.assertNotIn("teardown complete", result.stderr)
-                commands = self.commands()
-                self.assertTrue(any("create" in command for command in commands))
-                self.assertFalse(any(" rm " in command for command in commands))
-                self.assert_no_residue()
+        """Known limit: a run whose guardian is killed cannot remove its project."""
+        result = self.harness(
+            'runtime_begin\nkill -KILL "$VERIFY_GUARD_CHILD"\n', rules=self.owned()
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Verification teardown failed", result.stderr)
+        self.assertIn(RUNBOOK, result.stderr)
+        self.assertNotIn("teardown complete", result.stderr)
+        commands = self.commands()
+        self.assertTrue(any("create" in command for command in commands))
+        self.assertFalse(any(" rm " in command for command in commands))
+        self.assert_no_residue()
 
     def test_hung_teardown_is_bounded_and_fails(self):
         started = time.monotonic()
@@ -983,20 +985,70 @@ class DockerLifecycleTest(EngineCase):
             rules=[{"match": "docker compose * down *", "signal_group": True}],
         )
         self.assertEqual(result.returncode, 143, result.stderr)
-        filter_ = "label=com.docker.compose.project=proj"
-        self.assertEqual(
-            self.commands(),
-            [
-                "docker compose -p proj -f compose.oca-document-page.yaml"
-                " down --volumes --remove-orphans",
-                f"docker container ls -aq --filter {filter_}",
-                f"docker volume ls -q --filter {filter_}",
-                f"docker network ls -q --filter {filter_}",
-            ],
-        )
+        self.assertEqual(self.commands(), COMPOSE_TEARDOWN)
         self.assertIn("Verification teardown complete: proj", result.stderr)
         self.assertNotIn(RUNBOOK, result.stderr)
         self.assert_no_residue()
+
+
+class TeardownCodeTest(EngineCase):
+    """Teardown code is captured before project creation, or nothing is created."""
+
+    def test_teardown_survives_loss_of_the_library(self):
+        losses = {
+            "removed": 'unlink -- "$VERIFY_TEST_LIB"',
+            "replaced": 'printf "exit 9\\n" > "$VERIFY_TEST_LIB"',
+        }
+        ends = {"exit 0": 0, "kill -TERM $$": 143, "kill -KILL $$": -signal.SIGKILL}
+        # Only this private copy is lost; the Compose files stay in place.
+        lib = self.tmp / "private runtime.sh"
+        cases = itertools.product(("docker", "podman"), losses, ends)
+        for runtime, loss, end in cases:
+            with self.subTest(runtime=runtime, loss=loss, end=end):
+                self.log.unlink(missing_ok=True)
+                shutil.copy(LIB, lib)
+                result = self.harness(
+                    f"runtime_begin\n{losses[loss]}\n{end}\n",
+                    runtime=runtime,
+                    rules=self.owned(),
+                    env={"VERIFY_TEST_LIB": str(lib)},
+                )
+                self.assertEqual(result.returncode, ends[end], result.stderr)
+                self.assertEqual(lib.exists(), loss == "replaced")
+                if runtime == "podman":
+                    self.assert_one_teardown()
+                else:
+                    self.assertEqual(self.commands(), COMPOSE_TEARDOWN)
+                self.assertNotIn("Verification teardown failed", result.stderr)
+                self.assert_no_residue()
+
+    def test_failed_guardian_startup_creates_nothing(self):
+        faults = {
+            "exits early": "runtime_guard() { return 1; }",
+            "incomplete": "unset -f runtime_teardown",
+            "never ready": "runtime_guard() { IFS= read -r _ || true; }",
+        }
+        cases = [
+            *itertools.product(("docker", "podman"), ("exits early", "incomplete")),
+            # Waits out the startup bound, which does not depend on the engine.
+            ("podman", "never ready"),
+        ]
+        for runtime, fault in cases:
+            with self.subTest(runtime=runtime, fault=fault):
+                self.log.unlink(missing_ok=True)
+                result = self.harness(
+                    f"{faults[fault]}\nruntime_begin\necho unreachable\n",
+                    runtime=runtime,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("refusing to start", result.stderr)
+                self.assertNotIn("unreachable", result.stdout)
+                commands = self.commands()
+                if runtime == "docker":
+                    self.assertEqual(commands, [])
+                self.assertFalse(any("create" in command for command in commands))
+                self.assertFalse(any(" rm " in command for command in commands))
+                self.assert_no_residue()
 
 
 class ProjectIdentityTest(EngineCase):

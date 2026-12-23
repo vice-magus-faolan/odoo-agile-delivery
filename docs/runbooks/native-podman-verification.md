@@ -156,6 +156,12 @@ on its own. Teardown, from the first inventory through removal and the final che
 runs once and is bounded by `VERIFY_TEARDOWN_SECONDS` (default 300); one that exceeds it
 is stopped.
 
+The guardian takes its teardown code from the running verifier's memory and never reads
+`scripts/lib/runtime.sh` again, so a rollback that removes or replaces that file during
+a run does not disable teardown. It confirms that this code loaded before the verifier
+creates anything; without that confirmation within 10 seconds, the verifier exits with
+status 1 and creates nothing.
+
 A failing phase keeps its exit status. Teardown that fails, leaves resources, exceeds
 its deadline or whose inventory fails turns success into status 1; under Podman it also
 points to the survivor procedure above. The first `INT` or `TERM` stops the run and
@@ -179,9 +185,12 @@ Docker Compose projects.
 - Prior-source trees and build temporary files use `TMPDIR`; point it at a filesystem
   with enough space.
 - The Compose contract test is skipped where Docker Compose is not installed.
-- If the teardown guardian fails to start or is killed, nothing removes the project. The
-  run then reports a failed teardown and never exits 0; under Podman the next run
-  refuses to start until the resources are recovered.
+- If the teardown guardian is killed, nothing removes the project. The run then reports
+  a failed teardown and never exits 0; under Podman the next run refuses to start until
+  the resources are recovered.
+- Under Docker Compose, teardown still reads the checkout's Compose files. If a rollback
+  removes those during a run, removal fails; the final inventories still run and the run
+  reports a failed teardown.
 - If the verifier is killed with `SIGKILL` while an engine command is creating a
   resource, that command can outlive the guardian's final checks and leave the resource
   behind. The next Podman run refuses to start until it is recovered. Docker Compose

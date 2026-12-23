@@ -21,8 +21,12 @@ VERIFY_TEARDOWN_STARTED=0
 VERIFY_TEARDOWN_STOP=0
 VERIFY_STOP_COUNT=0
 VERIFY_RUNBOOK=docs/runbooks/native-podman-verification.md
-# The teardown guardian re-enters this file in an isolated process.
-RUNTIME_LIB=${BASH_SOURCE[0]}
+# Every function teardown needs. runtime_start_guard hands the guardian these
+# definitions as text; it has no other access to this file, so keep them complete.
+VERIFY_TEARDOWN_FUNCTIONS=(
+    runtime_guard runtime_teardown runtime_remove_project runtime_inventory
+    podman_remove_project podman_inventory runtime_podman
+)
 
 runtime_select() {
     VERIFY_RUNTIME=${VERIFY_RUNTIME-docker}
@@ -281,33 +285,53 @@ runtime_begin() {
 # once. Teardown therefore never has to launch a process while a stop could be
 # lost. Bash keeps the coprocess pipe close-on-exec, so engine helpers that
 # outlive a command never hold it open.
+#
+# The guardian runs code captured from this shell and never reads this file, so
+# a rollback that removes or replaces the file mid-run cannot disable teardown.
+# It confirms on descriptor 3 that the code loaded. Without that confirmation
+# the run ends here, before it owns anything.
 runtime_start_guard() {
-    local stdout
+    local stdout ready program
+    # The program defines the functions, then runs the one its arguments name.
+    if ! program=$(
+        declare -p VERIFY_PROJECT_LABEL &&
+            declare -f "${VERIFY_TEARDOWN_FUNCTIONS[@]}" &&
+            printf '%s\n' '"$@"'
+    ); then
+        printf '%s\n' "The teardown code is incomplete; refusing to start." >&2
+        exit 1
+    fi
     exec {stdout}>&1
     coproc VERIFY_GUARD {
         trap '' INT TERM
         export VERIFY_LOCK_FD=${VERIFY_LOCK_FD:-}
-        exec setsid -w bash -c 'source "$1" && shift && runtime_guard "$@"' runtime-guard \
-            "$RUNTIME_LIB" "$VERIFY_TEARDOWN_SECONDS" "$VERIFY_PROJECT_NAME" "${COMPOSE[@]}" \
-            >&"$stdout" {stdout}>&-
+        exec setsid -w bash -c "$program" runtime-guard \
+            runtime_guard "$program" "$VERIFY_TEARDOWN_SECONDS" "$VERIFY_PROJECT_NAME" "${COMPOSE[@]}" \
+            3>&1 >&"$stdout" {stdout}>&-
     }
     exec {stdout}>&-
     # Bash unsets the coprocess variables once it reaps the guardian.
     VERIFY_GUARD_CHILD=${VERIFY_GUARD_PID:-}
-    if [[ -z $VERIFY_GUARD_CHILD ]]; then
+    ready=${VERIFY_GUARD[0]:-}
+    # A guardian that fails to load ends the pipe; one that hangs times out,
+    # then sees end of input when this shell exits.
+    if [[ -z $VERIFY_GUARD_CHILD || -z $ready ]] || ! IFS= read -r -t 10 _ <&"$ready"; then
         printf '%s\n' "The teardown guardian did not start; refusing to start." >&2
         exit 1
     fi
 }
 
-# runtime_guard SECONDS PROJECT COMPOSE...: the guardian's body.
+# runtime_guard PROGRAM SECONDS PROJECT COMPOSE...: the guardian's body.
+# PROGRAM is the text this process was itself loaded from.
 runtime_guard() {
-    local seconds=$1
-    shift
+    local program=$1 seconds=$2
+    shift 2
+    printf 'ready\n' >&3
+    exec 3>&-
     # A request line or end of input (the verifier is gone) starts teardown.
     IFS= read -r _ || true
-    exec timeout -k 10 "$seconds" bash -c 'source "$1" && shift && runtime_teardown "$@"' \
-        runtime-teardown "$RUNTIME_LIB" "$@" </dev/null
+    exec timeout -k 10 "$seconds" bash -c "$program" runtime-teardown \
+        runtime_teardown "$@" </dev/null
 }
 
 # INT and TERM handler. The first stop of a running verifier starts teardown

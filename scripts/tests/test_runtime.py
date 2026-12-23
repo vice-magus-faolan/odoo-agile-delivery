@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -20,11 +21,20 @@ SURVIVOR = "label=odoo-agile-delivery.verify.project"
 PRIOR = "/prior/addons"
 PUBLISH = {"-p", "--publish", "--publish-all", "-P"}
 RUNBOOK = "docs/runbooks/native-podman-verification.md"
+# Teardown's label-filtered inventories of this project, in removal order.
+INVENTORIES = [
+    f"podman ps -aq --filter {OWNER}",
+    f"podman volume ls -q --filter {OWNER}",
+    f"podman network ls -q --filter {OWNER}",
+]
+# A stop sent from this process is only trapped where SIGINT was not ignored
+# when the test started, as it is for a background job of a non-interactive shell.
+INT_TRAPPABLE = signal.getsignal(signal.SIGINT) is not signal.SIG_IGN
 # Records argv and answers from ordered rules: glob, status, output, uses, action.
 FAKE_ENGINE = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    import fnmatch, json, os, signal, sys, time
+    import fcntl, fnmatch, json, os, signal, sys, time
     name = os.path.basename(sys.argv[0])
     args = sys.argv[1:]
     line = " ".join([name, *args])
@@ -49,8 +59,20 @@ FAKE_ENGINE = textwrap.dedent(
         if rule.get("iid"):
             with open(args[args.index("--iidfile") + 1], "w") as iid:
                 iid.write(rule["iid"])
+        if rule.get("probe_lock"):
+            probe = os.open(store, os.O_RDONLY)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = "free"
+            except BlockingIOError:
+                held = "held"
+            os.close(probe)
+            with open(os.environ["FAKE_LOG"] + ".lock", "a") as result:
+                result.write(held + "\\n")
         if rule.get("signal_group"):
-            os.killpg(int(os.environ["FAKE_PGID"]), signal.SIGTERM)
+            stop = rule["signal_group"]
+            stop = getattr(signal, stop) if isinstance(stop, str) else signal.SIGTERM
+            os.killpg(int(os.environ["FAKE_PGID"]), stop)
             time.sleep(0.5)
         time.sleep(rule.get("sleep", 0))
         sys.stdout.write(rule.get("out", ""))
@@ -111,7 +133,7 @@ class EngineCase(unittest.TestCase):
             {"match": "podman unshare true"},
             {
                 "match": "podman info *",
-                "out": f"true false false v1 cgroupfs {self.store}\n",
+                "out": f"true false false v1 cgroupfs |{self.store}|\n",
             },
         ]
 
@@ -153,7 +175,12 @@ class EngineCase(unittest.TestCase):
             "FAKE_RULES": str(self.rules),
             "FAKE_STORE": str(self.store),
         }
-        for name in ("POSTGRES_PASSWORD", "CONTAINER_HOST", "CONTAINER_CONNECTION"):
+        for name in (
+            "POSTGRES_PASSWORD",
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "VERIFY_TEARDOWN_SECONDS",
+        ):
             environment.pop(name, None)
         environment.update(env or {})
         return subprocess.run(
@@ -187,17 +214,44 @@ class EngineCase(unittest.TestCase):
         self.assertFalse([call for call in self.calls() if alive(call["pid"])])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    @staticmethod
+    def owned():
+        """Rules listing one owned container, volume and network, once each."""
+        return [
+            {"match": listing, "out": resource, "uses": 1}
+            for listing, resource in zip(
+                INVENTORIES, ("c1\n", "v1\n", "n1\n"), strict=True
+            )
+        ]
+
+    def assert_one_teardown(self):
+        """One removal per owned kind, then the final absence checks, once."""
+        commands = self.commands()
+        for inventory in INVENTORIES:
+            self.assertEqual(commands.count(inventory), 2, commands)
+        self.assertEqual(
+            [command for command in commands if " rm " in command],
+            [
+                removal("container", "c1"),
+                removal("volume", "v1"),
+                removal("network", "n1"),
+            ],
+        )
+        self.assertEqual(commands[-3:], INVENTORIES)
+
 
 class RuntimeSelectionTest(unittest.TestCase):
     """Entry points reject an invalid or non-local engine before any other work."""
 
-    def run_entrypoint(self, entrypoint, value, podman="", env=None):
+    def run_entrypoint(self, entrypoint, value, podman="", env=None, extra=None):
+        """Run ENTRYPOINT with recording stubs; EXTRA maps more stubs to bodies."""
+        tools = {"docker": "", "podman": podman, "python3": "", "chmod": "", "git": ""}
+        tools.update(extra or {})
         with tempfile.TemporaryDirectory(prefix="verify select-") as tmp:
             stub_bin = Path(tmp)
             log = shlex.quote(str(stub_bin / "calls.log"))
-            for tool in ("docker", "podman", "python3", "chmod", "git"):
+            for tool, body in tools.items():
                 stub = stub_bin / tool
-                body = podman if tool == "podman" else ""
                 stub.write_text(
                     f'#!/bin/sh\n{body}\necho "{tool} $*" >> {log}\nexit 99\n'
                 )
@@ -248,12 +302,17 @@ class RuntimeSelectionTest(unittest.TestCase):
             "rootful info": (
                 {},
                 f'case "$1" in {version} {local}'
-                ' info) echo "false false false v2 systemd /store"; exit 0;; esac',
+                ' info) echo "false false false v2 systemd |/tmp|"; exit 0;; esac',
             ),
             "remote info": (
                 {},
                 f'case "$1" in {version} {local}'
-                ' info) echo "true true false v2 systemd /store"; exit 0;; esac',
+                ' info) echo "true true false v2 systemd |/tmp|"; exit 0;; esac',
+            ),
+            "no store": (
+                {},
+                f'case "$1" in {version} {local}'
+                ' info) echo "true false false v2 systemd ||"; exit 0;; esac',
             ),
             "CONTAINER_HOST": ({"CONTAINER_HOST": "ssh://example.invalid"}, ""),
             "CONTAINER_CONNECTION": ({"CONTAINER_CONNECTION": ""}, ""),
@@ -267,6 +326,35 @@ class RuntimeSelectionTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertEqual(calls, "")
 
+    def test_teardown_prerequisites_are_checked_before_any_work(self):
+        """Both engines refuse unusable teardown tools or deadlines up front."""
+        unsupported = 'echo "unrecognized option" >&2; exit 1'
+        tool = "Verification teardown requires setsid --wait"
+        deadline = "VERIFY_TEARDOWN_SECONDS must be a whole number"
+        cases = [
+            ({}, {"setsid": unsupported}, tool),
+            ({}, {"timeout": unsupported}, tool),
+            *(
+                ({"VERIFY_TEARDOWN_SECONDS": value}, {}, deadline)
+                for value in ("0", "-1", "5s", "1.5", "01", "1000000000")
+            ),
+        ]
+        runs = [
+            (entrypoint, runtime, *case)
+            for entrypoint in ("verify", "verify-oca-document-page")
+            for runtime in ("docker", "podman")
+            for case in cases
+        ]
+        for entrypoint, runtime, env, extra, message in runs:
+            with self.subTest(entrypoint=entrypoint, runtime=runtime, env=env, **extra):
+                result, calls = self.run_entrypoint(
+                    entrypoint, runtime, env=env, extra=extra
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                # No engine, build, compile or checkout command ran.
+                self.assertEqual(calls, "")
+
 
 class PodmanLifecycleTest(EngineCase):
     def test_remote_or_rootful_engine_is_refused_before_project_state(self):
@@ -275,8 +363,20 @@ class PodmanLifecycleTest(EngineCase):
             "remote info": [
                 {
                     "match": "podman info *",
-                    "out": f"true true false v1 cgroupfs {self.store}\n",
+                    "out": f"true true false v1 cgroupfs |{self.store}|\n",
                 }
+            ],
+            "missing store": [
+                {
+                    "match": "podman info *",
+                    "out": f"true false false v1 cgroupfs |{self.tmp / 'absent'}|\n",
+                }
+            ],
+            "relative store": [
+                {"match": "podman info *", "out": "true false false v1 cgroupfs |.|\n"}
+            ],
+            "unexpected info": [
+                {"match": "podman info *", "out": f"true false false {self.store}\n"}
             ],
         }
         for name, rules in cases.items():
@@ -425,6 +525,101 @@ class PodmanLifecycleTest(EngineCase):
                 self.assertIn("Stop signal received during teardown", result.stderr)
                 self.assert_no_residue()
 
+    def stops(self):
+        """Two different stops when SIGINT can be trapped here, else two TERMs."""
+        if INT_TRAPPABLE:
+            return ("SIGTERM", "SIGINT"), 130
+        return ("SIGTERM", "SIGTERM"), 143
+
+    def test_repeated_group_stops_during_teardown_run_it_once(self):
+        (first, second), status = self.stops()
+        result = self.harness(
+            "runtime_begin\n",
+            rules=[
+                *self.owned(),
+                {"match": removal("container", "c1"), "signal_group": first},
+                {"match": removal("volume", "v1"), "signal_group": second},
+            ],
+        )
+        # The latest stop is honored after one complete teardown.
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assert_one_teardown()
+        self.assertEqual(result.stderr.count("Verification teardown started"), 1)
+        self.assertIn("Verification teardown complete: proj", result.stderr)
+        self.assertIn(f"honored after teardown (status {status})", result.stderr)
+        self.assert_no_residue()
+
+    def test_stop_during_the_run_starts_teardown_itself(self):
+        cases = [("TERM", 143)] + ([("INT", 130)] if INT_TRAPPABLE else [])
+        for stop, status in cases:
+            with self.subTest(stop):
+                self.log.unlink(missing_ok=True)
+                result = self.harness(
+                    f"runtime_begin\nkill -{stop} $$\necho unreachable\n",
+                    rules=[
+                        *self.owned(),
+                        # A further stop during teardown keeps the first status.
+                        {"match": removal("volume", "v1"), "signal_group": True},
+                    ],
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn("unreachable", result.stdout)
+                self.assert_one_teardown()
+                self.assertIn(f"(status {status})", result.stderr)
+                self.assert_no_residue()
+
+    def test_stop_as_the_exit_trap_begins_still_tears_down(self):
+        # The stop arrives inside the EXIT trap before teardown is requested.
+        result = self.harness(
+            "runtime_begin\ntrap 'kill -TERM $$; runtime_on_exit' EXIT\nexit 0\n",
+            rules=self.owned(),
+        )
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assert_one_teardown()
+        self.assertEqual(result.stderr.count("Verification teardown started"), 1)
+        self.assertIn("Verification teardown complete: proj", result.stderr)
+        self.assert_no_residue()
+
+    def test_stop_during_project_creation_tears_down(self):
+        result = self.harness(
+            "runtime_begin\necho unreachable\n",
+            rules=[
+                *self.owned(),
+                {"match": "podman network create *", "signal_group": True},
+            ],
+        )
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertNotIn("unreachable", result.stdout)
+        self.assert_one_teardown()
+        self.assert_no_residue()
+
+    def test_failure_keeps_precedence_over_a_stop_during_teardown(self):
+        result = self.harness(
+            "runtime_begin\nexit 7\n",
+            rules=[
+                *self.owned(),
+                {"match": removal("container", "c1"), "signal_group": True},
+            ],
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assert_one_teardown()
+        self.assertIn("Stop signal received during teardown", result.stderr)
+
+    def test_killed_verifier_is_still_torn_down_under_the_lock(self):
+        result = self.harness(
+            "runtime_begin\nkill -KILL $$\n",
+            rules=[
+                *self.owned(),
+                {"match": removal("container", "c1"), "probe_lock": True},
+            ],
+        )
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        # The guardian tore down on its own and kept the store lock meanwhile.
+        self.assert_one_teardown()
+        self.assertEqual(Path(f"{self.log}.lock").read_text(), "held\n")
+        self.assertFalse(any(call["lock"] for call in self.calls()))
+        self.assert_no_residue()
+
     def test_hung_teardown_is_bounded_and_fails(self):
         started = time.monotonic()
         result = self.harness(
@@ -471,6 +666,51 @@ class PodmanLifecycleTest(EngineCase):
                 commands = self.commands()
                 self.assertFalse(any("create" in command for command in commands))
                 self.assertFalse(any(" rm " in command for command in commands))
+
+    def recovery_store(self):
+        """Resolve the store with the runbook's own Survivors command."""
+        runbook = (ROOT / RUNBOOK).read_text().splitlines()
+        (command,) = [line for line in runbook if line.startswith("store=$(podman")]
+        result = self.harness(
+            f"{command}\nprintf 'STORE=%s|\\n' \"$store\"\n",
+            rules=[
+                {
+                    "match": "podman info --format {{.Store.GraphRoot}}|",
+                    "out": f"{self.store}|\n",
+                }
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.rsplit("STORE=", 1)[1].removesuffix("|\n")
+
+    def test_store_with_trailing_space_is_locked_exactly(self):
+        # The exact store ends in a space; its trimmed sibling also exists.
+        sibling = self.store
+        self.store = Path(f"{sibling} ")
+        self.store.mkdir()
+        self.assertEqual(self.recovery_store(), str(self.store))
+        # A competing recovery on the exact store excludes the verifier.
+        holder = os.open(self.recovery_store(), os.O_RDONLY)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        refused = self.harness("runtime_begin\n")
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.assertIn("refusing to overlap", refused.stderr)
+        self.assertFalse(any("create" in command for command in self.commands()))
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        # A lock on the trimmed sibling is another store and does not exclude it;
+        # while the verifier runs, it holds the exact store against recovery.
+        other = os.open(sibling, os.O_RDONLY)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        self.log.unlink(missing_ok=True)
+        result = self.harness(
+            "runtime_begin\n",
+            rules=[{"match": "podman network create *", "probe_lock": True}],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(f"{self.log}.lock").read_text(), "held\n")
+        self.assert_no_residue()
 
     def test_survivor_refusal_points_to_the_runbook(self):
         refused = self.harness(

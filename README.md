@@ -125,7 +125,9 @@ pre-commit run --all-files --show-diff-on-failure
 `./scripts/verify` installs, upgrades, uninstalls and reinstalls the core and optional
 non-Document-Page addons in disposable databases, running native Odoo, browser
 and concurrency tests. It automatically removes its owned containers, volumes and
-networks on exit and checks that teardown completed.
+networks on exit and checks that teardown completed. Both verifiers need util-linux
+`setsid` with `--wait` and GNU coreutils `timeout` with `--kill-after` for that
+teardown, and check them before creating anything.
 
 Docker Compose is the default and CI engine. Set `VERIFY_RUNTIME=podman` to run either
 verifier with native rootless Podman instead; see

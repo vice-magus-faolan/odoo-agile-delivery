@@ -21,6 +21,12 @@ rootless, non-remote operation. A remote client, including one made remote by
 connecting; a rootful engine rejects it too. It uses no `podman-compose`, socket or
 Docker API shim.
 
+Both verifiers, with either engine, also exit with status 2 before they touch project
+state unless their teardown can run: util-linux `setsid` must support `--wait`, GNU
+coreutils `timeout` must support `--kill-after`, and `VERIFY_TEARDOWN_SECONDS` (default
+300) must be a whole number of seconds from 1 to 999999999. They check this by running
+the teardown mechanism once, as `setsid -w timeout -k 10 <seconds> true`.
+
 ## What stays the same
 
 Both engines share one set of phases in `scripts/verify` and
@@ -95,27 +101,28 @@ outside the verifier.
 
 ## One run at a time
 
-Podman runs of both verifiers take an `flock` on the rootless store directory reported
-by `podman info --format '{{.Store.GraphRoot}}'`. Every run that uses the same store
-serializes on it, whichever verifier it is and whatever its `XDG_RUNTIME_DIR`; there is
-no separate lock file or override. A second run exits with status 75 instead of
-overlapping. After taking the lock, the verifier also exits with status 75, creating
-nothing, if any container, volume or network labelled
-`odoo-agile-delivery.verify.project` survives from an earlier run or if that inventory
-cannot be read. The verifier never adopts or removes another project's resources. A run
-keeps the lock until its teardown finishes, even if the verifier itself is killed during
-teardown.
+Podman runs of both verifiers take an `flock` on the rootless store directory that
+`podman info` reports as `{{.Store.GraphRoot}}`, read exactly, including any leading or
+trailing spaces. Every run that uses the same store serializes on it, whichever verifier
+it is and whatever its `XDG_RUNTIME_DIR`; there is no separate lock file or override. A
+second run exits with status 75 instead of overlapping. After taking the lock, the
+verifier also exits with status 75, creating nothing, if any container, volume or
+network labelled `odoo-agile-delivery.verify.project` survives from an earlier run or if
+that inventory cannot be read. The verifier never adopts or removes another project's
+resources. A run keeps the lock until its teardown finishes, even if the verifier itself
+is killed.
 
 ### Survivors
 
-A survivor means a verifier was killed without teardown, for example by `SIGKILL` or
-host failure, or that its teardown failed or exceeded its deadline. Recover it as the
-same account and under the same lock, so that no verifier can be running or start while
-you work:
+A survivor means that a teardown did not finish: it failed or exceeded its deadline, its
+guardian was killed, or the host failed. Recover it as the same account and under the
+same lock, so that no verifier can be running or start while you work. Read the store
+path exactly as the verifiers do; they print it, shell-quoted, when they take the lock:
 
 ```bash
 podman unshare true  # fails unless this CLI is the local rootless engine
-store=$(podman info --format '{{.Store.GraphRoot}}')
+# The closing '|' keeps the exact path, including trailing spaces.
+store=$(podman info --format '{{.Store.GraphRoot}}|') && store=${store%|}
 flock --nonblock --close "$store" bash  # exits 1 while a verifier holds the store
 ```
 
@@ -136,15 +143,24 @@ volumes alone. Exit the shell to release the lock.
 
 On every exit the verifier removes its own labelled containers, volumes and network,
 then checks label-filtered container (including stopped), volume and network
-inventories. The whole teardown, from the first inventory through removal and the final
-checks, runs in its own session: a further `INT` or `TERM` to the verifier's process
-group cannot interrupt it, and the stop is recorded and honored afterwards. Teardown is
-bounded by `VERIFY_TEARDOWN_SECONDS` (default 300); one that exceeds it is stopped.
+inventories. A teardown guardian does this work. The verifier starts it, before the run
+owns any resource, in its own session with `INT` and `TERM` ignored, so no stop to the
+verifier's process group can reach it, and the guardian keeps the store lock until
+teardown ends. When the verifier exits, or is stopped, it hands teardown to the guardian
+and waits for it; if the verifier is killed, even by `SIGKILL`, the guardian tears down
+on its own. Teardown, from the first inventory through removal and the final checks,
+runs once and is bounded by `VERIFY_TEARDOWN_SECONDS` (default 300); one that exceeds it
+is stopped.
 
 A failing phase keeps its exit status. Teardown that fails, leaves resources, exceeds
 its deadline or whose inventory fails turns success into status 1; under Podman it also
-points to the survivor procedure above. `INT` and `TERM` exit with 130 and 143 after
-teardown. The same teardown applies to Docker Compose projects.
+points to the survivor procedure above. The first `INT` or `TERM` stops the run and
+starts teardown; the verifier then exits with 130 or 143. A further stop during teardown
+is recorded and honored afterwards: it turns an otherwise successful run into 130 or 143
+and never overrides a failure. A stop that arrives as the verifier is already exiting is
+handled as the first stop: teardown still runs once and the run reports 130 or 143. A
+verifier killed by `SIGKILL` reports no status of its own. The same teardown applies to
+Docker Compose projects.
 
 ## Limitations
 

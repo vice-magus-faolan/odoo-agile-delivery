@@ -15,26 +15,50 @@
 VERIFY_PROJECT_LABEL=odoo-agile-delivery.verify.project
 # Exit status for a refused start (overlap, survivor or unreadable inventory).
 VERIFY_REFUSED=75
+# Teardown starts once, from the EXIT trap or the first INT/TERM, whichever
+# comes first. Later stops are only recorded (latest status and a count).
+VERIFY_TEARDOWN_STARTED=0
 VERIFY_TEARDOWN_STOP=0
+VERIFY_STOP_COUNT=0
 VERIFY_RUNBOOK=docs/runbooks/native-podman-verification.md
-# Teardown re-enters this file in an isolated process.
+# The teardown guardian re-enters this file in an isolated process.
 RUNTIME_LIB=${BASH_SOURCE[0]}
 
 runtime_select() {
     VERIFY_RUNTIME=${VERIFY_RUNTIME-docker}
     case $VERIFY_RUNTIME in
-        docker)
-            printf '%s\n' "Verification runtime: docker (Docker Compose)"
-            ;;
-        podman)
-            podman_check_host || exit 2
-            ;;
+        docker | podman) ;;
         *)
             printf 'Unsupported VERIFY_RUNTIME=%q; use docker (default) or podman.\n' "$VERIFY_RUNTIME" >&2
             exit 2
             ;;
     esac
+    runtime_check_teardown || exit 2
+    if [[ $VERIFY_RUNTIME == podman ]]; then
+        podman_check_host || exit 2
+    else
+        printf '%s\n' "Verification runtime: docker (Docker Compose)"
+    fi
     export VERIFY_RUNTIME
+}
+
+# Teardown runs under setsid --wait (util-linux) and timeout --kill-after (GNU
+# coreutils) within VERIFY_TEARDOWN_SECONDS. Run exactly that mechanism once
+# before the run owns anything, so a missing or incompatible tool or an invalid
+# deadline cannot first surface after resources exist. timeout treats 0 as no
+# limit, so the deadline must be a positive whole number of seconds.
+runtime_check_teardown() {
+    VERIFY_TEARDOWN_SECONDS=${VERIFY_TEARDOWN_SECONDS:-300}
+    if [[ ! $VERIFY_TEARDOWN_SECONDS =~ ^[1-9][0-9]{0,8}$ ]]; then
+        printf 'VERIFY_TEARDOWN_SECONDS must be a whole number of seconds from 1 to 999999999, not %q.\n' \
+            "$VERIFY_TEARDOWN_SECONDS" >&2
+        return 1
+    fi
+    if ! setsid -w timeout -k 10 "$VERIFY_TEARDOWN_SECONDS" true; then
+        printf 'Verification teardown requires setsid --wait (util-linux) and timeout --kill-after (GNU coreutils); see %s.\n' \
+            "$VERIFY_RUNBOOK" >&2
+        return 1
+    fi
 }
 
 # Native mode must be the local rootless engine before any command can reach
@@ -56,17 +80,30 @@ podman_check_host() {
         printf 'VERIFY_RUNTIME=podman requires the local rootless engine; this CLI is remote or rootful. See %s.\n' "$VERIFY_RUNBOOK" >&2
         return 1
     fi
-    if ! info=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.ServiceIsRemote}} {{.Host.Security.SELinuxEnabled}} {{.Host.CgroupsVersion}} {{.Host.CgroupManager}} {{.Store.GraphRoot}}'); then
+    # The store directory comes last, between ' |' and a closing '|', so it is
+    # read exactly, leading and trailing spaces included. Manual recovery reads
+    # it the same way (see the runbook), so both lock the same directory.
+    if ! info=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.ServiceIsRemote}} {{.Host.Security.SELinuxEnabled}} {{.Host.CgroupsVersion}} {{.Host.CgroupManager}} |{{.Store.GraphRoot}}|'); then
         printf '%s\n' "Podman host inspection failed." >&2
         return 1
     fi
-    read -r rootless remote selinux cgroups manager store <<< "$info"
-    if [[ $rootless != true || $remote != false || -z $store ]]; then
+    if [[ $info != *' |'*'|' ]]; then
+        printf 'Unexpected podman info output; refusing to start: %q\n' "$info" >&2
+        return 1
+    fi
+    read -r rootless remote selinux cgroups manager <<< "${info%% |*}"
+    store=${info#* |}
+    store=${store%|}
+    if [[ $rootless != true || $remote != false ]]; then
         printf 'VERIFY_RUNTIME=podman supports local rootless Podman only (rootless %s, remote %s).\n' "$rootless" "$remote" >&2
         return 1
     fi
+    if [[ $store != /* || ! -d $store ]]; then
+        printf 'Podman reports no usable store directory (GraphRoot %q); refusing to start.\n' "$store" >&2
+        return 1
+    fi
     VERIFY_PODMAN_STORE=$store
-    printf 'Verification runtime: podman (%s; local rootless, cgroups %s, manager %s, store %s)\n' \
+    printf 'Verification runtime: podman (%s; local rootless, cgroups %s, manager %s, store %q)\n' \
         "${version#podman version }" "$cgroups" "$manager" "$store"
     printf '%s\n' "Podman runs configure no CPU or memory caps; none are claimed or enforced."
     if [[ $selinux == true ]]; then
@@ -176,14 +213,14 @@ podman_profile_oca_document_page() {
 podman_acquire_lock() {
     local store=$VERIFY_PODMAN_STORE
     if ! exec {VERIFY_LOCK_FD}<"$store"; then
-        printf 'Cannot open the Podman store %s for locking; refusing to start.\n' "$store" >&2
+        printf 'Cannot open the Podman store %q for locking; refusing to start.\n' "$store" >&2
         exit "$VERIFY_REFUSED"
     fi
     if ! flock -n "$VERIFY_LOCK_FD"; then
-        printf 'Another Podman verification or recovery holds the store %s; refusing to overlap.\n' "$store" >&2
+        printf 'Another Podman verification or recovery holds the store %q; refusing to overlap.\n' "$store" >&2
         exit "$VERIFY_REFUSED"
     fi
-    printf 'Holding Podman verification lock on store: %s\n' "$store"
+    printf 'Holding Podman verification lock on store: %q\n' "$store"
 }
 
 podman_inventory() {
@@ -223,13 +260,73 @@ runtime_begin() {
         podman_acquire_lock
         podman_refuse_survivors
     fi
+    # A stop before the handlers below are set ends the run with nothing to
+    # remove; the guardian then finds no project resources.
+    runtime_start_guard
     printf 'Owning fresh disposable verification project: %s\n' "$VERIFY_PROJECT_NAME"
-    trap cleanup_verification_resources EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'runtime_stop 130' INT
+    trap 'runtime_stop 143' TERM
+    trap runtime_on_exit EXIT
     if [[ $VERIFY_RUNTIME == podman ]]; then
         podman_create_project
     fi
+}
+
+# Start the teardown guardian before the run owns anything. It enters its own
+# session with INT and TERM ignored, so no stop to the verifier's process group
+# can reach it, and it inherits the store lock. It waits until the verifier
+# requests teardown or exits, even by SIGKILL, then runs the bounded teardown
+# once. Teardown therefore never has to launch a process while a stop could be
+# lost. Bash keeps the coprocess pipe close-on-exec, so engine helpers that
+# outlive a command never hold it open.
+runtime_start_guard() {
+    local stdout
+    exec {stdout}>&1
+    coproc VERIFY_GUARD {
+        trap '' INT TERM
+        export VERIFY_LOCK_FD=${VERIFY_LOCK_FD:-}
+        exec setsid -w bash -c 'source "$1" && shift && runtime_guard "$@"' runtime-guard \
+            "$RUNTIME_LIB" "$VERIFY_TEARDOWN_SECONDS" "$VERIFY_PROJECT_NAME" "${COMPOSE[@]}" \
+            >&"$stdout" {stdout}>&-
+    }
+    exec {stdout}>&-
+    # Bash unsets the coprocess variables once it reaps the guardian.
+    VERIFY_GUARD_CHILD=${VERIFY_GUARD_PID:-}
+    if [[ -z $VERIFY_GUARD_CHILD ]]; then
+        printf '%s\n' "The teardown guardian did not start; refusing to start." >&2
+        exit 1
+    fi
+}
+
+# runtime_guard SECONDS PROJECT COMPOSE...: the guardian's body.
+runtime_guard() {
+    local seconds=$1
+    shift
+    # A request line or end of input (the verifier is gone) starts teardown.
+    IFS= read -r _ || true
+    exec timeout -k 10 "$seconds" bash -c 'source "$1" && shift && runtime_teardown "$@"' \
+        runtime-teardown "$RUNTIME_LIB" "$@" </dev/null
+}
+
+# INT and TERM handler. The first stop of a running verifier starts teardown
+# itself, so no stop can end the run without it, including one that arrives
+# as the EXIT trap begins. Once teardown has started a stop is only recorded,
+# then honored after teardown.
+runtime_stop() {
+    if (( VERIFY_TEARDOWN_STARTED++ )); then
+        VERIFY_TEARDOWN_STOP=$1
+        VERIFY_STOP_COUNT=$(( VERIFY_STOP_COUNT + 1 ))
+        return 0
+    fi
+    cleanup_verification_resources "$1"
+}
+
+runtime_on_exit() {
+    local status=$?
+    if (( VERIFY_TEARDOWN_STARTED++ )); then
+        return "$status"
+    fi
+    cleanup_verification_resources "$status"
 }
 
 runtime_build_odoo() {
@@ -392,7 +489,7 @@ runtime_inventory() {
 
 # runtime_teardown PROJECT COMPOSE...: remove the project, then confirm by
 # label that no container (including stopped), volume or network remains.
-# Runs only inside runtime_teardown_isolated.
+# Runs only inside the guardian (runtime_guard).
 runtime_teardown() {
     local failed=0 kind resources
     VERIFY_PROJECT_NAME=$1
@@ -411,43 +508,43 @@ runtime_teardown() {
     return "$failed"
 }
 
-# Run the whole teardown, from inventory through the final checks, in its own
-# session within VERIFY_TEARDOWN_SECONDS, so a later stop to the verifier's
-# process group cannot skip removal and a hung engine cannot block the exit.
-# The child keeps the store lock until it finishes; its engine calls do not.
-runtime_teardown_isolated() {
-    local pid status
-    # Ignored signals survive fork and exec, so a stop that arrives before the
-    # child has left this process group cannot kill it.
-    trap '' INT TERM
-    VERIFY_LOCK_FD=${VERIFY_LOCK_FD:-} setsid -w timeout -k 10 "${VERIFY_TEARDOWN_SECONDS:-300}" \
-        bash -c 'source "$1" && shift && runtime_teardown "$@"' runtime-teardown \
-        "$RUNTIME_LIB" "$VERIFY_PROJECT_NAME" "${COMPOSE[@]}" &
-    pid=$!
-    trap 'VERIFY_TEARDOWN_STOP=130' INT
-    trap 'VERIFY_TEARDOWN_STOP=143' TERM
+# Ask the guardian to tear down and wait for its own exit status: 0, 1 for a
+# failed teardown, 124 or 137 past the deadline, 125 to 127 if it could not
+# run. The whole teardown, from inventory through the final checks, runs there
+# within VERIFY_TEARDOWN_SECONDS and keeps the store lock; its engine calls do
+# not hold the lock.
+runtime_await_teardown() {
+    local fd=${VERIFY_GUARD[1]:-} status stops
+    # If the guardian is already gone, the request must not kill the verifier
+    # with SIGPIPE; wait still reports how the guardian ended.
+    trap '' PIPE
+    if [[ -n $fd ]]; then
+        printf 'teardown\n' >&"$fd" 2>/dev/null || true
+        exec {fd}>&-
+    fi
     while :; do
-        if wait "$pid"; then
-            return 0
-        else
-            status=$?
+        stops=$VERIFY_STOP_COUNT
+        status=0
+        wait "$VERIFY_GUARD_CHILD" || status=$?
+        # A stop recorded meanwhile interrupts wait with that stop's status,
+        # 130 or 143, which the guardian never returns: wait again for the
+        # guardian itself instead of reporting the interruption.
+        if (( VERIFY_STOP_COUNT == stops || (status != 130 && status != 143) )); then
+            return "$status"
         fi
-        # A recorded stop interrupts wait; keep waiting for the child itself.
-        kill -0 "$pid" 2>/dev/null || return "$status"
     done
 }
 
+# cleanup_verification_resources STATUS: tear down once, then exit with the
+# original status unless teardown failed or a stop arrived during it.
 cleanup_verification_resources() {
-    local status=$? teardown=0
+    local status=$1 teardown=0
     trap - EXIT
-    # Record a stop during teardown and honor it only after teardown finishes.
-    trap 'VERIFY_TEARDOWN_STOP=130' INT
-    trap 'VERIFY_TEARDOWN_STOP=143' TERM
     printf 'Verification teardown started: %s (status %s)\n' "$VERIFY_PROJECT_NAME" "$status" >&2
-    runtime_teardown_isolated || teardown=$?
+    runtime_await_teardown || teardown=$?
     if (( teardown )); then
         if (( teardown == 124 || teardown == 137 )); then
-            printf 'Verification teardown exceeded %ss and was stopped; resources may remain.\n' "${VERIFY_TEARDOWN_SECONDS:-300}" >&2
+            printf 'Verification teardown exceeded %ss and was stopped; resources may remain.\n' "$VERIFY_TEARDOWN_SECONDS" >&2
         fi
         printf 'Verification teardown failed; original verification status: %s\n' "$status" >&2
         if [[ $VERIFY_RUNTIME == podman ]]; then

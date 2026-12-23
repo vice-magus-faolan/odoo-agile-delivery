@@ -23,9 +23,9 @@ Docker API shim.
 
 Both verifiers, with either engine, also exit with status 2 before they touch project
 state unless their teardown can run: util-linux `setsid` must support `--wait`, GNU
-coreutils `timeout` must support `--kill-after`, and `VERIFY_TEARDOWN_SECONDS` (default
-300) must be a whole number of seconds from 1 to 999999999. They check this by running
-the teardown mechanism once, as `setsid -w timeout -k 10 <seconds> true`.
+coreutils `timeout` must support `--kill-after`, and `VERIFY_TEARDOWN_SECONDS`
+(default 300) must be a whole number of seconds from 1 to 999999999. They check this by
+running the teardown mechanism once, as `setsid -w timeout -k 10 <seconds> true`.
 
 ## What stays the same
 

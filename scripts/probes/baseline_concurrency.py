@@ -60,7 +60,6 @@ def worker(env):
     _wait(directory / (name + ".go"))
     retries, outcome, first_conflict = 0, None, None
     while retries < 3:
-        (directory / (name + ".attempt")).touch()
         try:
             if data.get("client_uid"):
                 _portal_apply(env, data)
@@ -74,12 +73,13 @@ def worker(env):
                 revision.action_submit()
             else:
                 revision.action_approve()
-            outcome = "applied"
             (directory / (name + ".observed")).touch()
             if name == "winner":
                 (directory / "winner.mutated").touch()
                 _wait(directory / "winner.commit")
             env.cr.commit()
+            # Only a committed action counts; a failed commit retries above.
+            outcome = "applied"
             break
         except (SerializationFailure, ConcurrencyError) as error:
             if first_conflict is None:
@@ -93,10 +93,11 @@ def worker(env):
             )
             retries += 1
             (directory / (name + ".observed")).touch()
-            if name == "loser" and data.get("client_uid"):
-                # Keep the real first overlap conflict, then retry after commit.
+            if name == "loser":
+                # Do not spend retries while the winner is still committing.
                 _wait(directory / "winner.json")
-            time.sleep(0.1)
+            else:
+                time.sleep(0.1)
         except (AccessError, ValidationError):
             env.cr.rollback()
             outcome = "stale_rejected"
@@ -152,11 +153,35 @@ def _launch(env, directory, name, revision, uid, action, portal=None):
     return process
 
 
+def _await(directory, marker, processes):
+    """Wait for a worker MARKER; fail at once with a failed worker's own error."""
+    path = directory / marker
+    owner = processes[marker.split(".")[0]]
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        for name, process in processes.items():
+            # A failed worker, or the marker's owner exiting without it, can
+            # never complete this rendezvous.
+            exited = process.poll() is not None
+            if not exited or (process.returncode == 0 and process is not owner):
+                continue
+            if path.exists():
+                return
+            stdout, stderr = process.communicate(timeout=10)
+            raise AssertionError(
+                f"Baseline race {name} worker exited {process.returncode} before "
+                f"{marker}:\n{stderr[-4000:]}{stdout[-1000:]}"
+            )
+        if time.monotonic() >= deadline:
+            raise AssertionError("Missing baseline race rendezvous: " + marker)
+        time.sleep(0.02)
+
+
 def _race(env, revision, uid, action, *, portal=None, ordering="overlap"):
     with tempfile.TemporaryDirectory(
         prefix="solution-baseline-race-", dir="/var/lib/odoo"
     ) as temporary:
-        directory, processes = Path(temporary), []
+        directory, processes = Path(temporary), {}
         try:
             for name in ("winner", "loser"):
                 selected = (
@@ -164,22 +189,21 @@ def _race(env, revision, uid, action, *, portal=None, ordering="overlap"):
                     if isinstance(action, tuple)
                     else action
                 )
-                processes.append(
-                    _launch(env, directory, name, revision, uid, selected, portal)
+                processes[name] = _launch(
+                    env, directory, name, revision, uid, selected, portal
                 )
             for name in ("winner", "loser"):
-                _wait(directory / (name + ".ready"))
+                _await(directory, name + ".ready", processes)
             (directory / "winner.go").touch()
-            _wait(directory / "winner.mutated")
+            _await(directory, "winner.mutated", processes)
             if ordering == "committed":
                 (directory / "winner.commit").touch()
-                _wait(directory / "winner.json")
+                _await(directory, "winner.json", processes)
             (directory / "loser.go").touch()
-            # Portal overlap is controlled through the actual first result, not
-            # merely entry into the action before the winner is allowed to commit.
-            _wait(directory / ("loser.observed" if portal else "loser.attempt"))
+            # Hold the overlap until the loser has an actual first result.
+            _await(directory, "loser.observed", processes)
             (directory / "winner.commit").touch()
-            for process in processes:
+            for process in processes.values():
                 stdout, stderr = process.communicate(timeout=40)
                 assert process.returncode == 0, (stdout, stderr)
             results = [
@@ -212,7 +236,7 @@ def _race(env, revision, uid, action, *, portal=None, ordering="overlap"):
                 ), results
             return {"action": action, "workers": results}
         finally:
-            for process in processes:
+            for process in processes.values():
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=10)

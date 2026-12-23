@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
+source "$ROOT/scripts/lib/runtime.sh"
+# Select the engine for the whole run first; an invalid selection does nothing.
+runtime_select
 
 VERIFY_IMAGE_TAG=$(printf '%s' "$ROOT" | sha256sum | cut -d ' ' -f 1)
 export VERIFY_IMAGE_TAG
@@ -11,7 +14,10 @@ WORKTREE_NAMESPACE=$(printf '%s' "$(basename "$ROOT")" | tr '[:upper:]' '[:lower
 # Always own a fresh disposable project; never adopt a development stack.
 COMPOSE_PROJECT_NAME="odoo-agile-oca-verify-${WORKTREE_NAMESPACE%-}-$(date +%s%N)-$$"
 export COMPOSE_PROJECT_NAME
+VERIFY_PROJECT_NAME=$COMPOSE_PROJECT_NAME
 COMPOSE=(docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.oca-document-page.yaml)
+COMPOSE_RUN_OPTIONS=(--no-deps)
+podman_profile_oca_document_page
 DATABASE_INSTALL=odoo_agile_oca_document_page_install
 DATABASE_UPGRADE=odoo_agile_oca_document_page_upgrade
 DATABASE_REINSTALL=odoo_agile_oca_document_page_reinstall
@@ -19,21 +25,24 @@ MODULES=document_knowledge,document_page,document_page_project,project_agile,pro
 TEST_TAGS=/document_knowledge,/document_page,/document_page_project,/project_agile,/project_scrum,/project_agile_document_page,/project_scrum_document_page
 ADDONS_PATH=/usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons,/opt/oca-knowledge
 
-source "$ROOT/scripts/lib/compose-teardown.sh"
+runtime_begin
 
 chmod a+r "$ROOT/config/odoo.conf"
 chmod -R a+rX "$ROOT/addons"
+runtime_require_public_inputs "$ROOT/config/odoo.conf" "$ROOT/addons"
 python3 -m compileall -q addons scripts
-"${COMPOSE[@]}" config --quiet
-"${COMPOSE[@]}" build odoo
-"${COMPOSE[@]}" up -d --wait db
+if [[ $VERIFY_RUNTIME == docker ]]; then
+    "${COMPOSE[@]}" config --quiet
+fi
+runtime_build_odoo
+runtime_start_db
 
 reset_verification_database() {
-    "${COMPOSE[@]}" exec -T db dropdb -U odoo --if-exists "$1"
+    runtime_db_exec dropdb -U odoo --if-exists "$1"
 }
 
 run_odoo() {
-    "${COMPOSE[@]}" run --rm --no-deps odoo odoo \
+    runtime_odoo -- odoo \
         --config=/etc/odoo/odoo.conf \
         --addons-path="$ADDONS_PATH" \
         --stop-after-init \
@@ -47,7 +56,7 @@ uninstall_module() {
         "module = env['ir.module.module'].search([('name', '=', '$1')], limit=1)" \
         "module.button_immediate_uninstall()" \
         "env.cr.commit()" \
-        | "${COMPOSE[@]}" run --rm --no-deps -T odoo odoo shell \
+        | runtime_odoo --stdin -- odoo shell \
             --config=/etc/odoo/odoo.conf \
             --addons-path="$ADDONS_PATH" \
             -d "$DATABASE_REINSTALL" \

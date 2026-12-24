@@ -4,8 +4,9 @@ Do not seal payload-selected targets or authentication flags.
 """
 
 from odoo import _, api, fields, models
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import ValidationError
 from odoo.fields import Domain
+from odoo.tools import clean_context
 
 from .policy_authority import check_scope
 from .policy_evidence import (
@@ -247,20 +248,12 @@ class ProjectGitPolicyObservation(models.Model):
         "UNIQUE(fingerprint)", "This exact policy observation is already sealed."
     )
 
-    @api.model_create_multi
-    # Public creation cannot forge an authenticated observation seal.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Only the validated private observation producer can mint a seal.")
-        )
-
     # Observation seals cannot be edited after creation.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Policy observations are immutable."))
 
-    # Retained evidence must survive policy retries and revocation.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_observation(self):
         raise ValidationError(_("Policy evidence is retained."))
 
     @api.model
@@ -306,9 +299,8 @@ class ProjectGitPolicyObservation(models.Model):
         existing = self.search([("fingerprint", "=", digest)], limit=1)
         if existing:
             return existing
-        # Only re-resolved evidence may populate the seal, not caller defaults.
-        # pylint: disable-next=context-overridden
-        return super(ProjectGitPolicyObservation, self.sudo().with_context({})).create(
+        history = self.sudo().with_context(clean_context(self.env.context))
+        return history.create(
             {
                 "repository_id": repository.id,
                 "project_id": repository.project_id.id,

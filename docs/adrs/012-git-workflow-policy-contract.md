@@ -235,6 +235,16 @@ public create/write payloads, and context. DB administrators and trusted server 
 remain the trust root; a stored digest is not independently verifiable HMAC evidence
 after retention purge.
 
+The policy history models grant no ordinary create access. Authorized private producers
+use normal ORM creation after validating and deriving the record values. Their storage
+calls remove `default_*` inputs with Odoo's `clean_context`, preserving other context
+such as company selection. Policy actions that establish caller scope use the stricter
+`policy_company_context`: it retains only validated companies, not caller hints about
+authority, identity, or mode. Evidence cannot be edited even in sudo mode, and retention
+checks block ordinary deletion without blocking native module uninstall. A trusted
+scheduler can update only attempt and cursor progress fields; it cannot rewrite
+candidate identity, scope, or past events.
+
 Git facts alone are not immutable policy-ready seals. Policy evaluation uses the small
 validated snapshot boundary above, not mutable facts as decision records. Do not modify
 Git ingress into a policy executor. Exact repository plus exact PR head SHA already

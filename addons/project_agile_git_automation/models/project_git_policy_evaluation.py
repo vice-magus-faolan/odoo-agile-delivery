@@ -2,8 +2,9 @@
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
-from .policy_authority import clean_context, require_capability
+from .policy_authority import policy_company_context, require_capability
 from .policy_evidence import (
     MAX_BATCH,
     MAX_EVIDENCE,
@@ -87,20 +88,12 @@ class ProjectGitPolicyEvaluation(models.Model):
         "UNIQUE(fingerprint)", "This exact dry-run decision is already recorded."
     )
 
-    @api.model_create_multi
-    # Only the private evaluator may append a decision.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Only the bounded private evaluator can append a decision.")
-        )
-
     # Dry-run decisions are immutable evidence.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Policy dry-run decisions are immutable."))
 
-    # Retention is part of the decision audit contract.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_decision(self):
         raise ValidationError(_("Policy decision history is retained."))
 
     @api.model
@@ -349,9 +342,8 @@ class ProjectGitPolicyEvaluation(models.Model):
         existing = self.search([("fingerprint", "=", digest)], limit=1)
         if existing:
             return existing
-        # Persist server-derived evidence without caller defaults.
-        # pylint: disable-next=context-overridden
-        return super(ProjectGitPolicyEvaluation, self.sudo().with_context({})).create(
+        history = self.sudo().with_context(clean_context(self.env.context))
+        return history.create(
             {
                 "repository_id": repository.id,
                 "project_id": repository.project_id.id,
@@ -478,9 +470,9 @@ class ProjectGitRepository(models.Model):
             raise ValidationError(
                 _("Dry-run pagination requires a nonnegative integer cursor.")
             )
-        # Preview context is replaced to remove untrusted defaults.
+        # Run preview with company scope only, not caller authority hints.
         # pylint: disable-next=context-overridden
-        repository = self.with_context(clean_context(self.env))
+        repository = self.with_context(policy_company_context(self.env))
         repository.check_access("read")
         repository.project_id.check_access("read")
         if (

@@ -6,7 +6,7 @@ from odoo.exceptions import AccessError, ValidationError
 from .policy_authority import (
     check_identity,
     check_scope,
-    clean_context,
+    policy_company_context,
     reject_keys,
     require_capability,
 )
@@ -131,7 +131,7 @@ class ProjectGitPolicyRule(models.Model):
         return super(
             # Caller defaults must be removed, not merged back into this create.
             ProjectGitPolicyRule,
-            self.with_context(clean_context(self.env)),  # pylint: disable=context-overridden
+            self.with_context(policy_company_context(self.env)),  # pylint: disable=context-overridden
         ).create(values_list)
 
     def _check_control(self, owner=False, emergency=False):
@@ -209,7 +209,7 @@ class ProjectGitPolicyRule(models.Model):
         require_capability(self.env)
         # Strip caller defaults before resolving the fixed preview target.
         # pylint: disable-next=context-overridden
-        rule = self.with_context(clean_context(self.env))
+        rule = self.with_context(policy_company_context(self.env))
         rule.check_access("read")
         return rule.repository_id.action_dry_run_git_policy()
 

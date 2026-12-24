@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
 from .policy_evidence import MAX_BATCH
 
@@ -39,20 +40,16 @@ class ProjectGitPolicySchedule(models.Model):
         "UNIQUE(repository_id)", "One cursor per stable repository."
     )
 
-    @api.model_create_multi
-    # Public callers must not manufacture discovery cursors.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Only explicit approved apply activation creates discovery cursors.")
-        )
+    def write(self, values):
+        """Only the trusted scheduler updates cursor progress, not its scope."""
+        if not self.env.su:
+            raise AccessError(_("Discovery state is private scheduling data."))
+        if set(values) - {"after_pr_id", "next_run_at", "reason"}:
+            raise ValidationError(_("Discovery progress cannot change its repository."))
+        return super().write(values)
 
-    # Scheduling writes belong exclusively to the private scheduler.
-    def write(self, values):  # pylint: disable=method-required-super
-        raise AccessError(_("Discovery state is private scheduling data."))
-
-    # Discovery identity is retained rather than deleted.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_schedule(self):
         raise ValidationError(_("Discovery identity is retained."))
 
     @api.model
@@ -60,15 +57,10 @@ class ProjectGitPolicySchedule(models.Model):
         existing = self.sudo().search(
             [("repository_id", "=", activation.repository_id.id)], limit=1
         )
-        return existing or super(
-            # Cursor data is server-derived; discard caller defaults.
-            ProjectGitPolicySchedule,
-            self.sudo().with_context({}),  # pylint: disable=context-overridden
-        ).create(
-            {
-                "repository_id": activation.repository_id.id,
-            }
-        )
+        if existing:
+            return existing
+        scheduler = self.sudo().with_context(clean_context(self.env.context))
+        return scheduler.create({"repository_id": activation.repository_id.id})
 
     # Side-effect-only cursor update; the native write result is not its API.
     def _discover_page(self):  # pylint: disable=missing-return
@@ -111,9 +103,7 @@ class ProjectGitPolicySchedule(models.Model):
                 )
             except (AccessError, ValidationError):
                 reason = "invalid_authority"
-        # Exclude caller defaults from private cursor progress writes.
-        # pylint: disable-next=context-overridden
-        super(ProjectGitPolicySchedule, self.sudo().with_context({})).write(
+        self.sudo().with_context(clean_context(self.env.context)).write(
             {
                 "after_pr_id": cursor,
                 "reason": reason,

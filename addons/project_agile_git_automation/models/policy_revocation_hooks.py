@@ -97,8 +97,10 @@ class ProjectTaskType(models.Model):
             )
         return result
 
-    def unlink(self):
-        self.check_access("unlink")
+    # Stages belong to Project, not the policy addon. Protect them whenever
+    # retained revisions reference them; native policy removal needs no exception.
+    @api.ondelete(at_uninstall=True)
+    def _unlink_except_retained_policy_stage(self):
         if (
             self.env["project.git.policy.revision"]
             .sudo()
@@ -109,13 +111,12 @@ class ProjectTaskType(models.Model):
             )
         ):
             # Retained policy stages cannot be deleted by the ordinary ORM path.
-            raise ValidationError(  # pylint: disable=no-raise-unlink
+            raise ValidationError(
                 _(
                     "Policy stage history must be preserved; "
                     "archive or unlink it from the Project instead."
                 )
             )
-        return super().unlink()
 
 
 class ProjectTaskStagePersonal(models.Model):

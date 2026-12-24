@@ -8,7 +8,7 @@ from psycopg2.errors import DeadlockDetected, SerializationFailure
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 
-from .policy_authority import clean_context, require_capability
+from .policy_authority import policy_company_context, require_capability
 from .policy_evidence import MAX_BATCH, MAX_EVIDENCE
 from .project_git_policy_attempt import MAX_ATTEMPTS
 
@@ -39,7 +39,7 @@ class ProjectGitPolicyAttempt(models.Model):
         require_capability(self.env)
         # Retry must not inherit caller-selected defaults or authority hints.
         # pylint: disable-next=context-overridden
-        attempt = self.with_context(clean_context(self.env))
+        attempt = self.with_context(policy_company_context(self.env))
         attempt.check_access("read")
         attempt.rule_id._check_control()
         attempt = attempt.try_lock_for_update()

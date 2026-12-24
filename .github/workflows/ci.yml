@@ -49,9 +49,20 @@ jobs:
           pre-commit validate-config
           pre-commit run --all-files --show-diff-on-failure
 
-  modules:
+  # One job per part of scripts/verify; together they are one full verification.
+  verify:
+    name: verify (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 65
+    strategy:
+      # Report every failing part, not only the first.
+      fail-fast: false
+      matrix:
+        part:
+          - lifecycle
+          - standalone-core
+          - standalone-bridges
+          - combined
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,6 +75,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          VERIFY_PART: ${{ matrix.part }}
         run: |
           if [[ "$EVENT_NAME" == pull_request ]]; then
             timeout 3600 ./scripts/verify --pr "$PR_BASE" "$GITHUB_SHA" > verification.log 2>&1
@@ -74,7 +86,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-odoo-verification
+          name: native-odoo-verification-${{ matrix.part }}
           path: verification.log
           if-no-files-found: error
           retention-days: 7
+
+  # The required check: passes only when every part passed.
+  modules:
+    if: always()
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every verification part
+        env:
+          RESULT: ${{ needs.verify.result }}
+        run: test "$RESULT" = success

@@ -31,11 +31,15 @@ running the teardown mechanism once, as `setsid -w timeout -k 10 <seconds> true`
 
 Both engines share one set of phases in `scripts/verify` and
 `scripts/verify-oca-document-page`; only `scripts/lib/runtime.sh` knows how to call each
-engine. CI selection (`--pr`, `--addons`, full and documentation-only), the five
-prior-source populated upgrades, standalone and combined suites, native Project sharing
-and browser tests, lifecycle and concurrency or crash probes, and the OCA Document Page
-install, upgrade, uninstall and reinstall checks run unchanged. The OCA fixture still
-pins OCA `knowledge` at `e4a12c0c99866a5850840941d6f7ae3b3b27280d`.
+engine. With either engine, `scripts/verify` accepts the same selection (`--pr`,
+`--addons`, full and documentation-only) and runs the same four parts, or only the one
+named in `VERIFY_PART`. Together the parts cover the five prior-source populated
+upgrades, uninstall and reinstall, standalone and combined suites, native Project
+sharing and browser tests, and lifecycle and concurrency or crash probes. Focused runs
+skip the standalone installations that the selection does not affect; see
+[the contributor checks](../contributing.md). The OCA Document Page install, upgrade,
+uninstall and reinstall checks also run the same way with either engine. The OCA fixture
+still pins OCA `knowledge` at `e4a12c0c99866a5850840941d6f7ae3b3b27280d`.
 
 The Podman settings mirror `compose.yaml` with `compose.verify.yaml` and
 `compose.oca-document-page.yaml`. `scripts/tests/test_runtime.py` compares them with the

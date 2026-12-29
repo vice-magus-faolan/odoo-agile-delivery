@@ -19,11 +19,11 @@ class TestGitPolicyApply(TestGitPolicyEvaluation):
         self.attempts = self.env["project.git.policy.attempt"]
         self.effects = self.env["project.git.policy.effect"]
 
-    def _discover(self):
+    def _discover(self, **context):
+        repository = self.repository.with_user(self.author).with_context(**context)
         with patch.object(fields.Datetime, "now", return_value=self.now):
-            return self.attempts.with_user(self.author)._discover_repository(
-                self.repository.with_user(self.author), 0
-            )[0]
+            attempts = self.attempts.with_env(repository.env)
+            return attempts._discover_repository(repository, 0)[0]
 
     def _apply(self):
         with patch.object(fields.Datetime, "now", return_value=self.now):
@@ -43,6 +43,30 @@ class TestGitPolicyApply(TestGitPolicyEvaluation):
         self.assertNotEqual(attempt.state, "applied")
         self.assertEqual(self.task.stage_id, self.stages[0])
         self.assertFalse(self.effects.search([]))
+
+    def test_discovery_drops_defaults_but_keeps_native_append_context(self):
+        attempt_cls = type(self.attempts)
+        append_event = attempt_cls._append_event
+        append_contexts = []
+
+        def record_append(attempt, state, reason):
+            append_contexts.append(dict(attempt.env.context))
+            return append_event(attempt, state, reason)
+
+        companies = self.env.company.ids
+        with patch.object(attempt_cls, "_append_event", record_append):
+            attempt = self._discover(
+                allowed_company_ids=companies,
+                tz="UTC",
+                default_attempt_count=99,
+                default_lease_token="caller-lease",
+            )
+        self.assertEqual(attempt.attempt_count, 0)
+        self.assertFalse(attempt.sudo().lease_token)
+        self.assertEqual(
+            [(c.get("allowed_company_ids"), c.get("tz")) for c in append_contexts],
+            [(companies, "UTC")],
+        )
 
     def test_apply_exact_stage_only_and_semantic_replay(self):
         before = self.task.read(["agile_key", "agile_story_points", "parent_id"])
@@ -306,8 +330,12 @@ class TestGitPolicyApply(TestGitPolicyEvaluation):
 
     def test_public_and_forged_context_cannot_schedule_mutate_or_consume(self):
         attempt = self._discover()
+        schedules = self.env["project.git.policy.schedule"]
+        schedule = schedules.search([("repository_id", "=", self.repository.id)])
+        self.assertEqual(len(schedule), 1)
         for model in (
             self.attempts,
+            schedules,
             self.effects,
             self.env["project.git.policy.attempt.event"],
         ):
@@ -315,11 +343,17 @@ class TestGitPolicyApply(TestGitPolicyEvaluation):
                 model.with_user(self.author).with_context(policy_trusted=True).create(
                     {}
                 )
-        for item in (attempt,):
-            with self.assertRaises(AccessError):
-                item.with_user(self.author).write({"state": "queued"})
+        with self.assertRaises(AccessError):
+            attempt.with_user(self.author).with_context(policy_trusted=True).write(
+                {"state": "applied"}
+            )
+        with self.assertRaises(AccessError):
+            schedule.with_user(self.author).write({"after_pr_id": self.pr.id})
+        for item, identity in ((attempt, "task_id"), (schedule, "repository_id")):
             with self.assertRaises(ValidationError):
-                item.unlink()
+                item.sudo().write({identity: item[identity].id})
+            with self.assertRaises(ValidationError):
+                item.sudo().unlink()
         with self.assertRaises(ValidationError):
             self.task.with_context(policy_trusted=True).write(
                 {"git_policy_transition_version": 0}

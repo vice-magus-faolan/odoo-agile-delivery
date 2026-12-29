@@ -3,7 +3,7 @@
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 
-from .policy_authority import MODES, clean_context, require_capability
+from .policy_authority import MODES, policy_company_context, require_capability
 from .policy_revocation_hooks import _revoke
 
 CONTROLS = {
@@ -173,9 +173,9 @@ class ProjectProject(models.Model):
         """Fixed current-project navigation; target searches retain live Task rules."""
         self.ensure_one()
         require_capability(self.env)
-        # Navigation cannot retain caller defaults discarded by clean_context.
+        # Navigation is scoped to the validated companies, not caller hints.
         # pylint: disable-next=context-overridden
-        project = self.with_context(clean_context(self.env))
+        project = self.with_context(policy_company_context(self.env))
         project.check_access("read")
         return {
             "type": "ir.actions.act_window",

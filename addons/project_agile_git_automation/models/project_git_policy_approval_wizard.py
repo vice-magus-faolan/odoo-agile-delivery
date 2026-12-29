@@ -2,7 +2,7 @@
 
 from odoo import api, fields, models
 
-from .policy_authority import clean_context, reject_keys, require_capability
+from .policy_authority import policy_company_context, reject_keys, require_capability
 
 
 # Preserve the existing native approval boundary and module import layout.
@@ -32,7 +32,7 @@ class ProjectGitPolicyApprovalWizard(models.TransientModel):
         return super(
             # Replacement discards forged acknowledgment/identity defaults.
             ProjectGitPolicyApprovalWizard,
-            self.with_context(clean_context(self.env)),  # pylint: disable=context-overridden
+            self.with_context(policy_company_context(self.env)),  # pylint: disable=context-overridden
         ).create(values_list)
 
     def write(self, values):

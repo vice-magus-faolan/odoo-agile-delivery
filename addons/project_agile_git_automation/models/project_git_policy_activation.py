@@ -2,6 +2,7 @@
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
 from .policy_authority import (
     MODES,
@@ -83,20 +84,12 @@ class ProjectGitPolicyActivation(models.Model):
         "A revision can receive only one immutable approval epoch.",
     )
 
-    @api.model_create_multi
-    # Public creation must reject; only the authorized private producer persists.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Activation records require the explicit authorized activation action.")
-        )
-
     # Approval snapshots are immutable; delegation would permit mutation.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Policy activation snapshots are immutable."))
 
-    # Retained approval evidence cannot be deleted.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_activation(self):
         raise ValidationError(_("Policy activation history is retained."))
 
     @api.model
@@ -121,11 +114,8 @@ class ProjectGitPolicyActivation(models.Model):
             "stage_fingerprint": stage_fingerprint(revision),
             "native_side_effects_acknowledged": True,
         }
-        # Remove all caller defaults before the authorized snapshot write.
-        activation = super(
-            ProjectGitPolicyActivation,
-            self.sudo().with_context({}),  # pylint: disable=context-overridden
-        ).create(values)
+        history = self.sudo().with_context(clean_context(self.env.context))
+        activation = history.create(values)
         activation.project_id._git_policy_record_activation(activation)
         activation.repository_id._git_policy_record_activation(activation)
         return activation
@@ -221,30 +211,19 @@ class ProjectGitPolicyRevocation(models.Model):
         "UNIQUE(activation_id)", "Approval epochs have one terminal revocation."
     )
 
-    @api.model_create_multi
-    # Only the private revocation producer may create a tombstone.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _(
-                "Revocations require an authorized control action "
-                "or native revocation hook."
-            )
-        )
-
     # Tombstones remain immutable; super would change history.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Policy revocations are append-only."))
 
-    # Deletion would allow a revoked epoch to lose its terminal evidence.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_revocation(self):
         raise ValidationError(_("Policy revocations are retained."))
 
     @api.model
     def _append(self, activation, reason):
-        # Drop caller defaults before persisting server-derived revocation data.
-        # pylint: disable-next=context-overridden
-        return super(ProjectGitPolicyRevocation, self.sudo().with_context({})).create(
+        """Record terminal revocation from the authorized control or native hook."""
+        history = self.sudo().with_context(clean_context(self.env.context))
+        return history.create(
             {
                 "activation_id": activation.id,
                 "reason": reason,

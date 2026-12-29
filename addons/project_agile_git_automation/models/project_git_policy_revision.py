@@ -6,8 +6,8 @@ from odoo.exceptions import AccessError, ValidationError
 from .policy_authority import (
     check_identity,
     check_task_authority,
-    clean_context,
     exact_name,
+    policy_company_context,
     reject_keys,
     require_capability,
     stage_fingerprint,
@@ -132,7 +132,7 @@ class ProjectGitPolicyRevision(models.Model):
         return super(
             # Replacement strips caller defaults; merging would restore them.
             ProjectGitPolicyRevision,
-            self.with_context(clean_context(self.env)),  # pylint: disable=context-overridden
+            self.with_context(policy_company_context(self.env)),  # pylint: disable=context-overridden
         ).create(values_list)
 
     def _check_editable(self):
@@ -177,10 +177,9 @@ class ProjectGitPolicyRevision(models.Model):
         self.rule_id._revoke("revision_changed")
         return super().write(values)
 
-    # Revisions are retained evidence; calling super would permit deletion.
-    def unlink(self):  # pylint: disable=method-required-super
-        # Rejection is the invariant, not an uninstall-time cleanup hook.
-        raise ValidationError(  # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_retained_revision(self):
+        raise ValidationError(
             _("Policy revisions are retained; archive the rule instead.")
         )
 

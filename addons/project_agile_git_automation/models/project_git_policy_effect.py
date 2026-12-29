@@ -2,6 +2,7 @@
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
+from odoo.tools import clean_context
 
 
 class ProjectGitPolicyEffect(models.Model):
@@ -71,20 +72,12 @@ class ProjectGitPolicyEffect(models.Model):
         "This PR/Task stage effect has already been consumed.",
     )
 
-    @api.model_create_multi
-    # Public callers cannot forge consumed effects; private append follows write.
-    def create(self, vals_list):  # pylint: disable=method-required-super
-        raise AccessError(
-            _("Only an atomic authorized stage write consumes an effect.")
-        )
-
     # Consumed effects are immutable tombstones.
     def write(self, values):  # pylint: disable=method-required-super
         raise ValidationError(_("Consumed effect evidence is immutable."))
 
-    # Deletion would reopen an already consumed semantic effect.
-    def unlink(self):  # pylint: disable=method-required-super
-        # pylint: disable=no-raise-unlink
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_consumed_effect(self):
         raise ValidationError(_("Consumed effect tombstones are retained."))
 
     @api.model
@@ -114,9 +107,8 @@ class ProjectGitPolicyEffect(models.Model):
             or task.stage_id != attempt.revision_id.target_stage_id
         ):
             raise ValidationError(_("A settled approved stage transition is required."))
-        # Exclude caller defaults from the authorized effect receipt.
-        # pylint: disable-next=context-overridden
-        effect = super(ProjectGitPolicyEffect, self.sudo().with_context({})).create(
+        history = self.sudo().with_context(clean_context(self.env.context))
+        effect = history.create(
             {
                 "repository_id": attempt.repository_id.id,
                 "project_id": attempt.project_id.id,

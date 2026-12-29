@@ -1210,8 +1210,10 @@ class TestGitPolicyRules(TransactionCase):
         for record in (activation, self.revision):
             with self.assertRaises(ValidationError):
                 record.write({"execution_user_id": self.author.id})
+            with self.assertRaises(AccessError):
+                record.with_user(self.approver).unlink()
             with self.assertRaises(ValidationError):
-                record.unlink()
+                record.sudo().unlink()
 
     def test_executor_uid_one_portal_inactive_and_foreign_company_denied(self):
         portal = mail_new_test_user(
@@ -1367,6 +1369,25 @@ class TestGitPolicyRules(TransactionCase):
         self.stages[2].project_ids = [Command.clear()]
         with self.assertRaises(ValidationError):
             self._activate()
+
+    def test_retained_source_stage_survives_normal_stage_deletion(self):
+        stage = self.stages[1].with_user(self.manager)
+        unused = self.stages.create(
+            {"name": "Unused", "project_ids": [Command.link(self.project.id)]}
+        ).with_user(self.manager)
+        unused.unlink()
+        self.assertFalse(unused.exists())
+
+        activation = self._activate()
+        self.rule.unlink()  # Archives the rule but keeps its revision history.
+        with self.assertRaisesRegex(
+            ValidationError, "Policy stage history must be preserved"
+        ):
+            stage.unlink()
+
+        self.assertTrue(stage.exists())
+        self.assertEqual(self.revision.allowed_source_stage_ids, self.stages[:2])
+        self.assertTrue(activation.exists())
 
     def test_repository_identity_and_history_are_not_repurposable(self):
         activation = self._activate()
@@ -1530,7 +1551,9 @@ class TestGitPolicyRules(TransactionCase):
             self.revision.sudo().unlink()
         for model in ("project.git.policy.activation", "project.git.policy.revocation"):
             with self.assertRaises(AccessError):
-                self.env[model].sudo().create({})
+                self.env[model].with_user(self.approver).with_context(
+                    policy_trusted=True
+                ).create({})
 
     def test_company_membership_revocation_and_restoration_are_terminal(self):
         other_company = self.env["res.company"].create(

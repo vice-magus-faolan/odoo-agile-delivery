@@ -19,6 +19,20 @@ COMPOSE=(docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.yaml -f compose.ve
 COMPOSE_RUN_OPTIONS=()
 podman_profile_verify
 PRIOR_SOURCE_COMMITS=(898f0e105aed33aaeb6815fdc56edb10892f6165 2c974e580a436dacd9b526002f639e79fda544b1 0991cff1e5a53fd19c9fb24fb40941e7400beb3c 0e9ac4cd97359aa2df1fc1edaed49211fecda43c 1ab2436110e72d51dd81ad449e9cf22f906c25f1)
+# A full run executes every part in order. Each part resets the databases it
+# uses first, so CI can run one part per job with VERIFY_PART=NAME.
+# scripts/tests/test_verify_parts.py keeps the workflow matrix equal to this list.
+PARTS=(lifecycle standalone-core standalone-bridges combined)
+VERIFY_PART=${VERIFY_PART-all}
+# Checks started from here must not inherit the selection.
+export -n VERIFY_PART
+if [[ $VERIFY_PART != all ]]; then
+    if [[ $VERIFY_PART == *" "* || " ${PARTS[*]} " != *" $VERIFY_PART "* ]]; then
+        printf "Unsupported VERIFY_PART=%q; use all (default) or one of: %s\n" "$VERIFY_PART" "${PARTS[*]}" >&2
+        exit 2
+    fi
+    PARTS=("$VERIFY_PART")
+fi
 DATABASE_INSTALL=odoo_agile_verify_install
 DATABASE_UPGRADE=odoo_agile_verify_upgrade
 DATABASE_REINSTALL=odoo_agile_verify_reinstall
@@ -31,7 +45,11 @@ MODE=${PLAN[0]}
 SELECTED=${PLAN[1]}
 MODULES=${PLAN[2]}
 printf "Verification mode: %s\nSelected standalone unit addons: %s\nReason: %s\nExcluded unavailable bridges: %s\n" "$MODE" "$SELECTED" "${PLAN[3]}" "${PLAN[4]:-}"
-python3 -m unittest discover -s scripts/tests -v
+printf "Verification parts: %s\n" "${PARTS[*]}"
+# The script tests do not depend on the part, so only the first part runs them.
+if [[ ${PARTS[0]} == lifecycle ]]; then
+    python3 -m unittest discover -s scripts/tests -v
+fi
 if [[ $MODE == none ]]; then
     printf "%s\n" "Documentation-only changes; skipping Odoo verification."
     exit 0
@@ -87,13 +105,8 @@ run_unit_install() {
             tags+="${tags:+,}/$module"
         fi
     done
-    if [[ -n $tags ]]; then
-        printf "Native unit discovery: install=%s tags=%s\n" "$modules" "$tags"
-        run_odoo --database "$database" --init "$modules" --test-enable --test-tags "$tags"
-    else
-        printf "No selected unit suites in standalone install: %s\n" "$modules"
-        run_odoo --database "$database" --init "$modules"
-    fi
+    printf "Native unit discovery: install=%s tags=%s\n" "$modules" "$tags"
+    run_odoo --database "$database" --init "$modules" --test-enable --test-tags "$tags"
 }
 
 uninstall_module() {
@@ -129,8 +142,9 @@ probe() {
     { printf 'PHASE = "%s"\n' "$phase"; cat "$ROOT/scripts/probes/$file"; } | odoo_shell "$database" "$@"
 }
 
-runtime_start_db
-for PRIOR_SOURCE_COMMIT in "${PRIOR_SOURCE_COMMITS[@]}"; do
+# Populate one supported prior source, then update it with the candidate.
+verify_upgrade() {
+    local PRIOR_SOURCE_COMMIT=$1 phase
     reset_verification_database "$DATABASE_UPGRADE"
     # Install each supported prior source into the same owned DB used for its update.
     (
@@ -170,63 +184,126 @@ for PRIOR_SOURCE_COMMIT in "${PRIOR_SOURCE_COMMITS[@]}"; do
         done
     fi
     printf "%s\n" "Upgrade smoke test passed for $MODULES from $PRIOR_SOURCE_COMMIT."
+}
+
+# A standalone registry loads only its root addon and its dependencies. The
+# selector lists every dependent of a change, so an unlisted root loads only
+# unchanged source and would repeat the base result.
+verify_standalone() {
+    local root=$1 steps=$2
+    if [[ ,$SELECTED, != *,"$root",* ]]; then
+        printf "Standalone registry loads no changed addon, skipped: %s\n" "$steps"
+        return 0
+    fi
+    "$steps"
+}
+
+standalone_git_automation() {
+    reset_verification_database "$DATABASE_INSTALL"
+    run_unit_install "$DATABASE_INSTALL" project_agile_git_automation
+    printf "%s\n" "Independent optional Git policy install passed (without GitHub or Scrum)."
+}
+
+standalone_solution() {
+    reset_verification_database "$DATABASE_INSTALL"
+    run_unit_install "$DATABASE_INSTALL" project_agile_solution
+    odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_concurrency_probe.py"
+    printf "%s\n" "Independent optional solution install passed (without Scrum, Git, Sales or document backend)."
+    solution_lifecycle seed_core
+    run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution
+    solution_lifecycle check_core
+    uninstall_module project_agile_solution "$DATABASE_INSTALL"
+    solution_lifecycle removed_core
+    run_odoo --database "$DATABASE_INSTALL" --init project_agile_solution
+    solution_lifecycle reinstalled_core
+    printf "%s\n" "Independent solution persisted-data upgrade and uninstall/reinstall preserve native work; uninstall destroys solution history."
+}
+
+standalone_sales() {
+    reset_verification_database "$DATABASE_INSTALL"
+    run_unit_install "$DATABASE_INSTALL" project_agile_solution,sale_project project_agile_solution
+    printf "%s\n" "Independent optional Solution and Sales template confirmation install passed (without Git automation)."
+}
+
+standalone_scrum() {
+    reset_verification_database "$DATABASE_INSTALL"
+    run_unit_install "$DATABASE_INSTALL" project_agile_solution_scrum project_agile_solution,project_agile_solution_scrum
+    odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_scrum_probe.py"
+    printf "%s\n" "Independent optional solution Scrum bridge install and native relink/event races passed."
+    solution_lifecycle seed_bridge
+    run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution,project_agile_solution_scrum
+    solution_lifecycle check_bridge
+    uninstall_module project_agile_solution_scrum "$DATABASE_INSTALL"
+    solution_lifecycle removed_bridge
+    run_odoo --database "$DATABASE_INSTALL" --init project_agile_solution_scrum --update project_agile_solution
+    solution_lifecycle reinstalled_bridge
+    printf "%s\n" "Independent bridge persisted-data upgrade and uninstall/reinstall preserve native history without fabricated backfill."
+}
+
+verify_combined() {
+    reset_verification_database "$DATABASE_INSTALL"
+    # All addons share this registry: unrelated addons can override the same model.
+    # Exercise native sharing with every extension chain, not just custom tests.
+    COMBINED_ADDONS=${MODULES%,hr_timesheet}
+    TEST_TAGS=/${COMBINED_ADDONS//,/,/},/project:TestProjectSharingUi,/hr_timesheet:TestProjectSharingHrTimesheet
+    printf "Combined unit suites: %s\n" "$TEST_TAGS"
+    run_odoo --database "$DATABASE_INSTALL" --init "$MODULES" --test-enable --test-tags "$TEST_TAGS"
+    printf "%s\n" "Clean install passed for $MODULES."
+    odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/planning_concurrency_probe.py"
+    printf "%s\n" "Planning assign/return and reorder independent-process races passed."
+    odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/git_policy_concurrency_probe.py"
+    printf "%s\n" "Native Git policy scheduling, budget interruption, independent-process races and crash recovery passed."
+    odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/github_association_concurrency_probe.py"
+    printf "%s\n" "Current-delivery association proof and independent-process duplicate recovery passed."
+}
+
+verify_reinstall() {
+    reset_verification_database "$DATABASE_REINSTALL"
+    run_odoo --database "$DATABASE_REINSTALL" --init "$MODULES"
+    uninstall_module project_agile_solution_scrum
+    uninstall_module project_agile_solution
+    uninstall_module project_agile_git_automation
+    uninstall_module project_agile_git_github
+    uninstall_module project_agile_git
+    uninstall_module project_agile_ui
+    uninstall_module project_scrum_analytics
+    uninstall_module project_scrum
+    uninstall_module project_agile
+    uninstall_module hr_timesheet
+    run_odoo --database "$DATABASE_REINSTALL" --init "$MODULES"
+    printf "%s\n" "Uninstall/reinstall smoke test passed for $MODULES."
+}
+
+# Parts rely on set -e to stop at a failure: never call them in a condition.
+run_part() {
+    local part=$1 started=$SECONDS commit
+    printf "Verification part started: %s\n" "$part"
+    case $part in
+        lifecycle)
+            for commit in "${PRIOR_SOURCE_COMMITS[@]}"; do verify_upgrade "$commit"; done
+            verify_reinstall
+            ;;
+        standalone-core)
+            verify_standalone project_agile_git_automation standalone_git_automation
+            verify_standalone project_agile_solution standalone_solution
+            ;;
+        standalone-bridges)
+            verify_standalone project_agile_solution standalone_sales
+            verify_standalone project_agile_solution_scrum standalone_scrum
+            ;;
+        combined) verify_combined ;;
+        *) printf "No steps for verification part: %s\n" "$part" >&2; return 2 ;;
+    esac
+    printf "Verification part passed: %s (%ss)\n" "$part" "$(( SECONDS - started ))"
+}
+
+runtime_start_db
+printf "Verification setup finished after %ss.\n" "$SECONDS"
+for part in "${PARTS[@]}"; do
+    run_part "$part"
 done
-reset_verification_database "$DATABASE_INSTALL"
-run_unit_install "$DATABASE_INSTALL" project_agile_git_automation
-printf "%s\n" "Independent optional Git policy install passed (without GitHub or Scrum)."
-reset_verification_database "$DATABASE_INSTALL"
-run_unit_install "$DATABASE_INSTALL" project_agile_solution
-odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_concurrency_probe.py"
-printf "%s\n" "Independent optional solution install passed (without Scrum, Git, Sales or document backend)."
-solution_lifecycle seed_core
-run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution
-solution_lifecycle check_core
-uninstall_module project_agile_solution "$DATABASE_INSTALL"
-solution_lifecycle removed_core
-run_odoo --database "$DATABASE_INSTALL" --init project_agile_solution
-solution_lifecycle reinstalled_core
-printf "%s\n" "Independent solution persisted-data upgrade and uninstall/reinstall preserve native work; uninstall destroys solution history."
-reset_verification_database "$DATABASE_INSTALL"
-run_unit_install "$DATABASE_INSTALL" project_agile_solution,sale_project project_agile_solution
-printf "%s\n" "Independent optional Solution and Sales template confirmation install passed (without Git automation)."
-reset_verification_database "$DATABASE_INSTALL"
-run_unit_install "$DATABASE_INSTALL" project_agile_solution_scrum project_agile_solution,project_agile_solution_scrum
-odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/solution_scrum_probe.py"
-printf "%s\n" "Independent optional solution Scrum bridge install and native relink/event races passed."
-solution_lifecycle seed_bridge
-run_odoo --database "$DATABASE_INSTALL" --update project_agile_solution,project_agile_solution_scrum
-solution_lifecycle check_bridge
-uninstall_module project_agile_solution_scrum "$DATABASE_INSTALL"
-solution_lifecycle removed_bridge
-run_odoo --database "$DATABASE_INSTALL" --init project_agile_solution_scrum --update project_agile_solution
-solution_lifecycle reinstalled_bridge
-printf "%s\n" "Independent bridge persisted-data upgrade and uninstall/reinstall preserve native history without fabricated backfill."
-reset_verification_database "$DATABASE_INSTALL"
-# All addons share this registry: unrelated addons can override the same model.
-# Exercise native sharing with every extension chain, not just custom tests.
-COMBINED_ADDONS=${MODULES%,hr_timesheet}
-TEST_TAGS=/${COMBINED_ADDONS//,/,/},/project:TestProjectSharingUi,/hr_timesheet:TestProjectSharingHrTimesheet
-printf "Combined unit suites: %s\n" "$TEST_TAGS"
-run_odoo --database "$DATABASE_INSTALL" --init "$MODULES" --test-enable --test-tags "$TEST_TAGS"
-printf "%s\n" "Clean install passed for $MODULES."
-odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/planning_concurrency_probe.py"
-printf "%s\n" "Planning assign/return and reorder independent-process races passed."
-odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/git_policy_concurrency_probe.py"
-printf "%s\n" "Native Git policy scheduling, budget interruption, independent-process races and crash recovery passed."
-odoo_shell "$DATABASE_INSTALL" < "$ROOT/scripts/probes/github_association_concurrency_probe.py"
-printf "%s\n" "Current-delivery association proof and independent-process duplicate recovery passed."
-reset_verification_database "$DATABASE_REINSTALL"
-run_odoo --database "$DATABASE_REINSTALL" --init "$MODULES"
-uninstall_module project_agile_solution_scrum
-uninstall_module project_agile_solution
-uninstall_module project_agile_git_automation
-uninstall_module project_agile_git_github
-uninstall_module project_agile_git
-uninstall_module project_agile_ui
-uninstall_module project_scrum_analytics
-uninstall_module project_scrum
-uninstall_module project_agile
-uninstall_module hr_timesheet
-run_odoo --database "$DATABASE_REINSTALL" --init "$MODULES"
-printf "%s\n" "Uninstall/reinstall smoke test passed for $MODULES."
-printf "%s\n" "Verification passed."
+if [[ $VERIFY_PART == all ]]; then
+    printf "%s\n" "Verification passed."
+else
+    printf "Verification part only: %s; this is not a full verification.\n" "$VERIFY_PART"
+fi

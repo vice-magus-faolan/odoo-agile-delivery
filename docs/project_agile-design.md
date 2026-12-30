@@ -76,8 +76,10 @@ caller, so Agile, Sprint and team values are refused. Only the tasks it accepts 
 completed with elevation, from the Project configuration: the active default item type,
 environment lines and one key. A stage reserved for other item types is replaced by the
 first compatible stage, because the customer cannot see or change the type. A subtask is
-refused when the type of its parent does not allow the default type. Keys come last, so
-refused work does not use one.
+refused when the type of its parent does not allow the default type. Keys come last,
+after the checks on every task and subtask in the same save, so refused work does not
+use one. A failure after that point, such as in another extension, can still leave a gap
+in the numbers.
 
 The starting description of the item type is left out of customer tasks: it can hold
 internal guidance, and the customer would see it. Extensions of task creation must not

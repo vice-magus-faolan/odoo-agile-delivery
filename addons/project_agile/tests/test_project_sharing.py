@@ -1,9 +1,12 @@
 from contextlib import contextmanager
 
+from psycopg2.errors import NotNullViolation
+
 from odoo import Command
 from odoo.exceptions import AccessError, ValidationError
 from odoo.tests import Form, HttpCase, tagged
 from odoo.tests.common import TransactionCase
+from odoo.tools import mute_logger
 
 from odoo.addons.mail.tests.common import mail_new_test_user
 
@@ -299,6 +302,116 @@ class TestProjectSharingCreate(ProjectSharingCommon):
         self.assertEqual(work.agile_item_type_id, self.item_type)
         self.assertEqual(len(set(work.mapped("agile_key"))), 3)
         self.assertTrue(all(work.mapped("agile_key")))
+
+    def _breakdown(self, *names, **values):
+        """Commands for one subtask per level; values go on the deepest one."""
+        *outer, last = names
+        commands = [Command.create({"name": last, **values})]
+        for name in reversed(outer):
+            commands = [Command.create({"name": name, "child_ids": commands})]
+        return commands
+
+    def test_refused_subtask_stores_nothing_from_the_batch(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        denied_value = {"agile_key": False}
+        for valid, denied in (
+            (self._breakdown("Detail"), self._breakdown("Denied", **denied_value)),
+            (
+                self._breakdown("Middle", "Detail"),
+                self._breakdown("Middle", "Denied", **denied_value),
+            ),
+        ):
+            for context, first, second in (
+                ({}, {"child_ids": valid}, {"child_ids": denied}),
+                ({"default_child_ids": valid}, {}, {"child_ids": denied}),
+                ({"default_child_ids": denied}, {"child_ids": valid}, {}),
+            ):
+                with (
+                    self.subTest(context=context, first=first, second=second),
+                    self._assert_refused(AccessError, self.typed),
+                ):
+                    self._tasks(self.editor, self.typed, **context).create(
+                        [{"name": "First", **first}, {"name": "Second", **second}]
+                    )
+
+    def test_accepted_batch_gives_every_task_one_key(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        number = self._next_number(self.typed)
+        parents = self._tasks(
+            self.editor,
+            self.typed,
+            default_child_ids=self._breakdown("Middle", "Deep detail"),
+        ).create(
+            [
+                {"name": "First"},
+                {"name": "Second", "child_ids": self._breakdown("Detail")},
+            ]
+        )
+        self.env.invalidate_all()
+        self.assertEqual(parents.mapped("name"), ["First", "Second"])
+        work = self.env["project.task"].search([("id", "child_of", parents.ids)])
+        # Subtasks are numbered before their parent, like internal creation.
+        work = work.sorted(lambda task: int(task.agile_key.rpartition("-")[2]))
+        self.assertEqual(
+            work.mapped("name"),
+            ["Deep detail", "Middle", "Detail", "First", "Second"],
+        )
+        self.assertEqual(work.create_uid, self.editor)
+        for expected, task in enumerate(work, start=number):
+            self._assert_agile_policy(task, self.typed, expected)
+            with self.assertRaises(ValidationError):
+                task.write({"agile_key": f"{self.typed.agile_key}-999"})
+        self.assertEqual(self._next_number(self.typed), number + len(work))
+
+    def test_client_context_cannot_postpone_keys(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        for forged in (True, [], {"task_ids": []}):
+            with self.subTest(forged=forged):
+                parent = self._tasks(
+                    self.editor, self.typed, agile_pending_keys=forged
+                ).create({"name": "Parent", "child_ids": self._breakdown("Detail")})
+                parent.write({"child_ids": self._breakdown("Later detail")})
+                work = parent.sudo() | parent.sudo().child_ids
+                self.assertEqual(len(work), 3)
+                self.assertTrue(all(work.mapped("agile_key")))
+                self.assertEqual(len(set(work.mapped("agile_key"))), 3)
+
+    def test_refused_change_to_linked_work_uses_no_key(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        existing = self._tasks(self.editor, self.typed).create({"name": "Existing"})
+        self.env.flush_all()
+        with (
+            mute_logger("odoo.sql_db"),
+            self._assert_refused(NotNullViolation, self.typed),
+        ):
+            self._tasks(self.editor, self.typed).create(
+                {
+                    "name": "Parent",
+                    "child_ids": [
+                        *self._breakdown("Detail"),
+                        Command.update(existing.id, {"name": False}),
+                    ],
+                }
+            )
+            self.env.flush_all()
+
+    def test_refused_save_of_a_parent_uses_no_key(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        parent = self._tasks(self.editor, self.typed).create({"name": "Parent"})
+        self.env.flush_all()
+        stage = self._stage(self.typed, "Story intake")
+        detail = self._breakdown("Detail")
+        mixed = [
+            *self._breakdown("Accepted", "Detail"),
+            *self._breakdown("Accepted", "Denied", agile_key=False),
+        ]
+        for error, values in (
+            (ValidationError, {"child_ids": detail, "stage_id": stage.id}),
+            (AccessError, {"child_ids": mixed}),
+        ):
+            with self.subTest(values=values), self._assert_refused(error, self.typed):
+                parent.write(values)
+        self.assertFalse(parent.sudo().child_ids)
 
 
 @tagged("post_install", "-at_install")

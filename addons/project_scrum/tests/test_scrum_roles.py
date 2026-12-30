@@ -73,6 +73,51 @@ class TestScrumRoles(TransactionCase):
             )
         )
 
+    def test_shared_project_customer_creates_unscheduled_work(self):
+        customer = mail_new_test_user(
+            self.env, "role_scrum_customer", groups="base.group_portal"
+        )
+        self.project.privacy_visibility = "portal"
+        self.env["project.share.wizard"].create(
+            {
+                "res_model": "project.project",
+                "res_id": self.project.id,
+                "collaborator_ids": [
+                    Command.create(
+                        {
+                            "partner_id": customer.partner_id.id,
+                            "access_mode": "edit_limited",
+                            "send_invitation": False,
+                        }
+                    )
+                ],
+            }
+        )
+        team = self._team(self.project)
+        sprint = self._sprint(team)
+        tasks = (
+            self.env["project.task"]
+            .with_user(customer)
+            .with_context(default_project_id=self.project.id)
+        )
+        for values in ({"sprint_id": sprint.id}, {"agile_team_id": team.id}):
+            defaults = {f"default_{name}": value for name, value in values.items()}
+            with self.assertRaises(AccessError):
+                tasks.create([{"name": "Valid"}, {"name": "Forged", **values}])
+            with self.assertRaises(AccessError):
+                tasks.with_context(**defaults).create({"name": "Forged default"})
+        self.assertFalse(
+            self.env["project.task"].search([("project_id", "=", self.project.id)])
+        )
+        task = tasks.create({"name": "Customer request"}).sudo()
+        self.assertTrue(task.agile_key)
+        self.assertEqual(
+            task.agile_item_type_id, self.project.agile_default_item_type_id
+        )
+        self.assertFalse(task.sprint_id)
+        self.assertFalse(task.agile_team_id)
+        self.assertTrue(task.agile_is_product_backlog)
+
     def test_master_runs_sprint_member_places_work_without_administration(self):
         for user in (self.master, self.member):
             self.assertFalse(user.has_group("project.group_project_manager"))

@@ -1,0 +1,331 @@
+from contextlib import contextmanager
+
+from odoo import Command
+from odoo.exceptions import AccessError, ValidationError
+from odoo.tests import Form, HttpCase, tagged
+from odoo.tests.common import TransactionCase
+
+from odoo.addons.mail.tests.common import mail_new_test_user
+
+INTERNAL_TEMPLATE = "<p>Internal triage checklist</p>"
+
+
+class ProjectSharingCommon(TransactionCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.manager = mail_new_test_user(
+            cls.env, "sharing_manager", groups="project.group_project_manager"
+        )
+        cls.item_type = cls.env["project.agile.item.type"].create(
+            {
+                "name": "Client request",
+                "code": "sharing_client_request",
+                "tracks_environments": True,
+                "new_description_template": INTERNAL_TEMPLATE,
+            }
+        )
+
+    @classmethod
+    def _portal(cls, login):
+        return mail_new_test_user(cls.env, login, groups="base.group_portal")
+
+    @classmethod
+    def _project(cls, key, item_type=None, **values):
+        """An Agile Project whose first column is reserved for another item type."""
+        story = cls.env.ref("project_agile.project_agile_item_type_story")
+        return (
+            cls.env["project.project"]
+            .with_user(cls.manager)
+            .create(
+                {
+                    "name": "Shared client board",
+                    "privacy_visibility": "portal",
+                    "agile_enabled": True,
+                    "agile_key": key,
+                    "agile_default_item_type_id": item_type and item_type.id,
+                    "agile_environment_ids": [Command.create({"name": "Production"})],
+                    "type_ids": [
+                        Command.create(
+                            {
+                                "name": "Story intake",
+                                "sequence": 1,
+                                "agile_item_type_ids": [Command.set(story.ids)],
+                            }
+                        ),
+                        Command.create({"name": "New", "sequence": 2}),
+                        Command.create({"name": "Finished", "sequence": 3}),
+                    ],
+                    **values,
+                }
+            )
+        )
+
+    @classmethod
+    def _share(cls, project, modes):
+        """Use the native Share wizard, without sending invitations."""
+        cls.env["project.share.wizard"].with_user(cls.manager).create(
+            {
+                "res_model": "project.project",
+                "res_id": project.id,
+                "collaborator_ids": [
+                    Command.create(
+                        {
+                            "partner_id": user.partner_id.id,
+                            "access_mode": mode,
+                            "send_invitation": False,
+                        }
+                    )
+                    for user, mode in modes.items()
+                ],
+            }
+        ).action_share_record()
+
+    def _next_number(self, project):
+        """Number of the next key. Used numbers survive a database rollback."""
+        self.env.invalidate_all()
+        sequence = self.env["ir.sequence"].search(
+            [("code", "=", project._agile_sequence_code())]
+        )
+        return sequence.number_next_actual
+
+    def _count(self, project):
+        tasks = self.env["project.task"].with_context(active_test=False)
+        return tasks.search_count([("project_id", "=", project.id)])
+
+    def _assert_agile_policy(self, task, project, number):
+        """Check the internal values the customer cannot see."""
+        task = task.sudo()
+        self.assertEqual(task.project_id, project)
+        self.assertEqual(task.agile_key, f"{project.agile_key}-{number}")
+        self.assertEqual(task.agile_item_type_id, project.agile_default_item_type_id)
+        self.assertEqual(
+            task.agile_environment_status_ids.environment_id,
+            project.agile_environment_ids
+            if project.agile_default_item_type_id
+            else self.env["project.agile.environment"],
+        )
+
+
+@tagged("post_install", "-at_install")
+class TestProjectSharingCreate(ProjectSharingCommon):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.editor = cls._portal("sharing_editor")
+        cls.limited = cls._portal("sharing_limited")
+        cls.reader = cls._portal("sharing_reader")
+        cls.outsider = cls._portal("sharing_outsider")
+        cls.typed = cls._project("PSTYPED", cls.item_type)
+        cls.untyped = cls._project("PSNONE")
+        for project in cls.typed | cls.untyped:
+            cls._share(
+                project,
+                {cls.editor: "edit", cls.limited: "edit_limited", cls.reader: "read"},
+            )
+        cls.other = cls._project("PSOTHER", cls.item_type)
+        cls._share(cls.other, {cls.outsider: "edit"})
+
+    def _tasks(self, user, project, **context):
+        tasks = self.env["project.task"].with_user(user)
+        self.assertFalse(tasks.env.su)
+        return tasks.with_context(default_project_id=project.id, **context)
+
+    def _stage(self, project, name):
+        return project.type_ids.filtered(lambda stage: stage.name == name)
+
+    @contextmanager
+    def _assert_refused(self, error, projects):
+        """The attempt fails, stores no row and uses no key in any Project."""
+        before = [(self._count(p), self._next_number(p)) for p in projects]
+        with self.assertRaises(error):
+            yield
+        after = [(self._count(p), self._next_number(p)) for p in projects]
+        self.assertEqual(after, before)
+
+    def test_both_edit_modes_create_typed_and_untyped_work(self):
+        self.assertFalse(self.untyped.agile_default_item_type_id)
+        for project in self.typed | self.untyped:
+            for user in (self.editor, self.limited):
+                with self.subTest(project=project.agile_key, user=user.login):
+                    number = self._next_number(project)
+                    task = self._tasks(user, project).create(
+                        {"name": "Customer request", "description": "<p>My words</p>"}
+                    )
+                    self.env.invalidate_all()
+                    self.assertEqual(task.name, "Customer request")
+                    self.assertEqual(task.description, "<p>My words</p>")
+                    task.write({"name": "Customer correction"})
+                    self.assertEqual(task.display_name, "Customer correction")
+                    self.assertEqual(task.sudo().create_uid, user)
+                    self.assertIn(user.partner_id, task.sudo().message_partner_ids)
+                    self._assert_agile_policy(task, project, number)
+                    self.assertEqual(self._next_number(project), number + 1)
+                    for name in ("agile_key", "agile_item_type_id"):
+                        with self.assertRaises(AccessError):
+                            task.read([name])
+
+    def test_sharing_form_defaults_hide_internal_configuration(self):
+        fields_list = ["stage_id", "description", "agile_key", "agile_item_type_id"]
+        for project, stage in ((self.typed, "New"), (self.untyped, "Story intake")):
+            tasks = self._tasks(self.editor, project)
+            stage = self._stage(project, stage)
+            self.assertEqual(tasks.default_get(fields_list), {"stage_id": stage.id})
+            number = self._next_number(project)
+            view = "project.project_sharing_project_task_view_form"
+            with Form(tasks, view=view) as form:
+                self.assertEqual(form.stage_id, stage)
+                self.assertFalse(form.description)
+                form.name = "Form request"
+            self.assertEqual(form.record.sudo().stage_id, stage)
+            self._assert_agile_policy(form.record, project, number)
+        # Only Edit collaborators receive a default derived from the hidden type.
+        self.assertEqual(
+            self._tasks(self.reader, self.typed).default_get(fields_list),
+            {"stage_id": self._stage(self.typed, "Story intake").id},
+        )
+
+    def test_internal_template_is_not_shown_to_customers(self):
+        customer = self._tasks(self.editor, self.typed).create({"name": "Short"})
+        self.assertFalse(customer.description)
+        explicit = self._tasks(
+            self.editor, self.typed, default_description="<p>Link text</p>"
+        ).create({"name": "Prefilled"})
+        self.assertEqual(explicit.description, "<p>Link text</p>")
+        internal = self._tasks(self.manager, self.typed).create({"name": "Team work"})
+        self.assertEqual(internal.description, INTERNAL_TEMPLATE)
+
+    def test_chosen_column_stays_unless_the_type_forbids_it(self):
+        for project, chosen, expected in (
+            (self.typed, "Finished", "Finished"),
+            (self.typed, "Story intake", "New"),
+            (self.untyped, "Story intake", "Story intake"),
+        ):
+            stage = self._stage(project, chosen)
+            for context, values in (
+                ({"default_stage_id": stage.id}, {}),
+                ({}, {"stage_id": stage.id}),
+            ):
+                task = self._tasks(self.editor, project, **context).create(
+                    {"name": "Column request", **values}
+                )
+                self.assertEqual(task.stage_id, self._stage(project, expected))
+
+    def test_archived_default_type_leaves_work_untyped(self):
+        self.item_type.active = False
+        task = self._tasks(self.editor, self.typed).create({"name": "No active type"})
+        self.assertFalse(task.sudo().agile_item_type_id)
+        self.assertTrue(task.sudo().agile_key)
+
+    def test_forged_internal_input_stores_nothing(self):
+        for project in self.typed | self.untyped:
+            for values in (
+                {"agile_key": f"{project.agile_key}-99"},
+                {"agile_key": False},
+                {"agile_item_type_id": self.item_type.id},
+                {"agile_item_type_id": False},
+                {"agile_story_points": 5},
+                {"agile_tracks_environments": True},
+                {"agile_environment_status_ids": []},
+                {"project_id": self.other.id},
+            ):
+                defaults = {
+                    f"default_{name}": value
+                    for name, value in values.items()
+                    if name != "project_id"
+                }
+                attempts = [({}, [{"name": "Valid"}, {"name": "Forged", **values}])]
+                if defaults:
+                    attempts.append((defaults, [{"name": "Forged default"}]))
+                for context, vals_list in attempts:
+                    # Client context never stands in for authorization.
+                    tasks = self._tasks(
+                        self.editor, project, project_sharing_create=True, **context
+                    )
+                    with (
+                        self.subTest(values=values, context=context),
+                        self._assert_refused(AccessError, project | self.other),
+                    ):
+                        tasks.create(vals_list)
+
+    def test_unauthorized_callers_store_nothing(self):
+        company = self.env["res.company"].create({"name": "Other sharing company"})
+        self.manager.company_ids |= company
+        foreign = self._project("PSFOREIGN", self.item_type, company_id=company.id)
+        self._share(foreign, {self.editor: "edit"})
+        for user, project in (
+            (self.reader, self.typed),
+            (self.reader, self.untyped),
+            (self.outsider, self.typed),
+            (self.outsider, self.untyped),
+            (self.editor, self.other),
+            (self.editor, foreign),
+        ):
+            with (
+                self.subTest(user=user.login, project=project.agile_key),
+                self._assert_refused(AccessError, project),
+            ):
+                self._tasks(user, project).create({"name": "Refused"})
+
+    def test_limited_collaborator_sees_only_followed_work(self):
+        team_task = self._tasks(self.manager, self.typed).create({"name": "Team work"})
+        # Odoo lets current collaborators follow work created after sharing.
+        team_task.message_unsubscribe(self.limited.partner_id.ids)
+        own = self._tasks(self.limited, self.typed).create({"name": "Own request"})
+        tasks = self.env["project.task"].with_user(self.limited)
+        self.assertEqual(tasks.search([("project_id", "=", self.typed.id)]), own)
+        with self.assertRaises(AccessError):
+            team_task.with_user(self.limited).read(["name"])
+        with self.assertRaises(AccessError):
+            tasks.create({"name": "Below hidden work", "parent_id": team_task.id})
+
+    def test_subtasks_follow_the_configured_type_policy(self):
+        children = [Command.create({"name": "Customer detail"})]
+        for context, values in (
+            ({}, {"child_ids": children}),
+            ({"default_child_ids": children}, {}),
+        ):
+            with self._assert_refused(ValidationError, self.typed):
+                self._tasks(self.editor, self.typed, **context).create(
+                    {"name": "Refused breakdown", **values}
+                )
+        self.item_type.allowed_child_type_ids = self.item_type
+        parent = self._tasks(self.editor, self.typed).create(
+            {"name": "Accepted breakdown", "child_ids": children}
+        )
+        parent.write({"child_ids": [Command.create({"name": "Later detail"})]})
+        work = parent.sudo() | parent.sudo().child_ids
+        self.assertEqual(len(work), 3)
+        self.assertEqual(work.agile_item_type_id, self.item_type)
+        self.assertEqual(len(set(work.mapped("agile_key"))), 3)
+        self.assertTrue(all(work.mapped("agile_key")))
+
+
+@tagged("post_install", "-at_install")
+class TestProjectSharingTour(HttpCase, ProjectSharingCommon):
+    def _customer_journey(self, mode):
+        for key, item_type in (("PSTOURT", self.item_type), ("PSTOURN", None)):
+            with self.subTest(mode=mode, key=key):
+                user = self._portal(f"{key.lower()}_{mode}")
+                project = self._project(key, item_type)
+                first = self._next_number(project)
+                self._share(project, {user: mode})
+                url = "/my/projects"
+                self.start_tour(url, "agile_portal_task_create", login=user.login)
+                # A new browser session reads only what was stored.
+                self.start_tour(url, "agile_portal_task_reopen", login=user.login)
+                tasks = self.env["project.task"].search(
+                    [("project_id", "=", project.id)], order="id"
+                )
+                self.assertEqual(
+                    tasks.mapped("name"), ["Board request", "List request"]
+                )
+                self.assertEqual(tasks.create_uid, user)
+                for number, task in enumerate(tasks, start=first):
+                    self._assert_agile_policy(task, project, number)
+
+    def test_edit_collaborator_creates_from_board_and_list(self):
+        self._customer_journey("edit")
+
+    def test_limited_collaborator_creates_from_board_and_list(self):
+        self._customer_journey("edit_limited")

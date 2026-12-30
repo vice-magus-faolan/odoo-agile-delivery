@@ -196,7 +196,9 @@ class ProjectTask(models.Model):
             for values in vals_list
         ]
         tasks = super().create(values_list)
-        # Plain shared-Project work must not read internal Scrum fields.
+        if self._is_project_sharing_caller():
+            # Native sharing refuses Sprint and team input and hides these fields.
+            return tasks
         agile_tasks = tasks.filtered(lambda task: task.project_id.agile_enabled)
         if agile_tasks:
             agile_tasks.agile_team_id._register_membership()

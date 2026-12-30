@@ -27,6 +27,7 @@
             "project_agile/static/tests/tours/item_type_kanban.js",
             "project_agile/static/tests/tours/environment_status.js",
             "project_agile/static/tests/tours/epic_progress.js",
+            "project_agile/static/tests/tours/project_sharing.js",
         ]
     },
     "installable": True,

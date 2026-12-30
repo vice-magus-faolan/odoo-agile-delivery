@@ -1,8 +1,23 @@
+from contextlib import contextmanager
+
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.fields import Domain
 
 _FIBONACCI_STORY_POINTS = {0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89}
+
+
+class _PendingAgileKeys:
+    """Accepted customer tasks that still need a key, shared by one whole save.
+
+    Nested creates find it in the context. Clients can only send JSON values, so
+    they cannot supply this type. It delays keys and never grants access. Keep
+    comparison by identity: Odoo reuses environments whose contexts are equal,
+    and an equal but older object would lose the keys of a later save.
+    """
+
+    def __init__(self):
+        self.task_ids = []
 
 
 class ProjectTask(models.Model):
@@ -150,6 +165,28 @@ class ProjectTask(models.Model):
         )
 
     @api.model
+    def _is_project_sharing_caller(self):
+        """Whether native Project sharing keeps Agile fields from this caller."""
+        return not self._has_field_access(self._fields["agile_item_type_id"], "write")
+
+    @api.model
+    def _project_sharing_defaults(self, project, fields_list, values):
+        """Offer a valid first stage without revealing the type or its template."""
+        values.pop("agile_item_type_id", None)
+        item_type = project.sudo().agile_default_item_type_id
+        if (
+            "stage_id" in fields_list
+            and "default_stage_id" not in self.env.context
+            and item_type.active
+            and project._check_project_sharing_access()
+        ):
+            task = self.sudo().new(
+                {"project_id": project.id, "agile_item_type_id": item_type.id}
+            )
+            values["stage_id"] = task._first_agile_stage().id
+        return values
+
+    @api.model
     def default_get(self, fields_list):
         values = super().default_get(fields_list)
         # System-owned identities are allocated, never inherited from defaults.
@@ -162,6 +199,8 @@ class ProjectTask(models.Model):
         project = self.env["project.project"].browse(project_id)
         if not project.agile_enabled:
             return values
+        if self._is_project_sharing_caller():
+            return self._project_sharing_defaults(project, fields_list, values)
         item_type_id = self.env.context.get("default_agile_item_type_id")
         if "default_agile_item_type_id" not in self.env.context:
             default_type = project.agile_default_item_type_id
@@ -194,6 +233,8 @@ class ProjectTask(models.Model):
     def _onchange_new_description_template(self):
         # Only a pristine draft follows type changes. Saved/explicit text is owned
         # by its author; the transient field carries the old template across RPCs.
+        if self._is_project_sharing_caller():
+            return
         for task in self:
             if (
                 not task._origin.id
@@ -225,6 +266,8 @@ class ProjectTask(models.Model):
         for values in vals_list:
             self._check_environment_derived_input(values)
         values_list = [dict(values) for values in vals_list]
+        if self._is_project_sharing_caller():
+            return self._create_from_project_sharing(values_list)
         defaults = self.default_get(["project_id", "agile_item_type_id"])
         # Native Project owns default_project_id and its portal creation scope.
         project_ids = [
@@ -263,6 +306,55 @@ class ProjectTask(models.Model):
         return tasks
 
     @api.model
+    def _create_from_project_sharing(self, values_list):
+        """Create as the customer, then apply the Project policy they cannot see.
+
+        Native create checks every submitted field, context default and record as
+        the caller. Only the tasks it accepted are then completed with elevation,
+        using the Project configuration and never the submitted values.
+        """
+        # Like native sharing, add subtasks later: their type policy needs the
+        # type of the parent. Context defaults must not add them earlier either.
+        context = dict(self.env.context)
+        default_children = context.pop("default_child_ids", None)
+        children = [values.pop("child_ids", default_children) for values in values_list]
+        # Only the subtask default is removed.
+        # pylint: disable-next=context-overridden
+        tasks = super(ProjectTask, self.with_context(context)).create(values_list)
+        agile_tasks = tasks.sudo().filtered("project_id.agile_enabled")
+        for project, work in agile_tasks.grouped("project_id").items():
+            item_type = project.agile_default_item_type_id
+            if item_type.active:
+                # A type change also selects a valid stage and environment lines.
+                work.write({"agile_item_type_id": item_type.id})
+        with tasks._allocate_agile_keys_last() as (parents, pending):
+            for task, commands in zip(parents, children, strict=True):
+                if commands:
+                    task.write({"child_ids": commands})
+            # Subtasks are already listed, so they are numbered before parents.
+            pending.task_ids.extend(agile_tasks.ids)
+        return tasks
+
+    @contextmanager
+    def _allocate_agile_keys_last(self):
+        """Number accepted customer tasks once the whole save has been checked.
+
+        Used numbers survive a rollback, so a refusal anywhere in the save must
+        come first. Only the outermost save allocates; nested ones add their tasks.
+        """
+        pending = self.env.context.get("agile_pending_keys")
+        if isinstance(pending, _PendingAgileKeys):
+            yield self, pending
+            return
+        pending = _PendingAgileKeys()
+        yield self.with_context(agile_pending_keys=pending), pending
+        if pending.task_ids:
+            # The database checks some values only when they are written.
+            self.env.flush_all()
+            # Every listed task passed the native checks as the customer.
+            self.sudo().browse(pending.task_ids)._assign_agile_keys()
+
+    @api.model
     def _prepare_agile_task_values(self, project, values):
         if "agile_item_type_id" not in values:
             default_type = project.agile_default_item_type_id
@@ -299,7 +391,14 @@ class ProjectTask(models.Model):
             )
         return tasks
 
-    def write(self, values):
+    def write(self, values):  # pylint: disable=method-required-super
+        if "child_ids" in values and self._is_project_sharing_caller():
+            # Saving a parent can also create subtasks as the customer.
+            with self._allocate_agile_keys_last() as (tasks, _pending):
+                return tasks._write_with_agile_policy(values)
+        return self._write_with_agile_policy(values)
+
+    def _write_with_agile_policy(self, values):
         self._check_environment_derived_input(values)
         if "agile_key" in values:
             for task in self:

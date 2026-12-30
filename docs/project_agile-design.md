@@ -66,11 +66,24 @@ Item-type configuration has an explicit ACL: existing Project managers may read,
 update, and delete configuration; Project users may only read it. The menu is
 manager-only. Existing Project task access rules remain authoritative for task fields;
 no broad ACL bypasses native task record rules. Employee and manager ORM paths are
-covered by tests. With this addon installed, native portal creation in shared non-Agile
-Projects remains owned by Project. Portal creation in Agile-enabled Projects still has
-the pre-existing Agile Item Type access limitation. Portal task labels retain the native
-title without reading internal Agile keys; label caches are caller-specific. Agile
-fields remain outside native portal field access.
+covered by tests. Portal task labels retain the native title without reading internal
+Agile keys; label caches are caller-specific. Agile fields remain outside native portal
+field access.
+
+Native Project sharing owns customer task creation in plain and Agile-enabled Projects.
+Its create checks every submitted field, context default and record as the portal
+caller, so Agile, Sprint and team values are refused. Only the tasks it accepts are then
+completed with elevation, from the Project configuration: the active default item type,
+environment lines and one key. A stage reserved for other item types is replaced by the
+first compatible stage, because the customer cannot see or change the type. A subtask is
+refused when the type of its parent does not allow the default type. Keys come last,
+after the checks on every task and subtask in the same save, so refused work does not
+use one. A failure after that point, such as in another extension, can still leave a gap
+in the numbers.
+
+The starting description of the item type is left out of customer tasks: it can hold
+internal guidance, and the customer would see it. Extensions of task creation must not
+read internal fields as this caller; see `_is_project_sharing_caller`.
 
 ## Initial ordinary views and actions
 

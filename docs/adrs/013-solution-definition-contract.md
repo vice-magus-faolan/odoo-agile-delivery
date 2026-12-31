@@ -384,11 +384,19 @@ sealed requirement content and specification number/state. Context edges are uni
 event/requirement revision. Status distinguishes `captured`, observed `empty`, and
 `not_available` for history predating the bridge. There is no backfill.
 
+Retired links are never captured or counted, even when the caller's context includes
+archived records. Work with only retired links is recorded as `empty`.
+
 Draft/unapproved context is labeled and sealed, not approved by Sprint commitment. Later
 edits, links or approval cannot change historical events. Capture uses the same Task
 claim as competing link/scope changes and preserves native close/Task ordering and
 complete rollback; no extra Solution-wide capture write is needed. It changes no native
 Sprint assignment, state, points or analytics formulas.
+
+A customer completing or reopening a shared Task cannot read its Sprint or requirements.
+For these events the system reads the exact links, after the customer's own Task write
+access is checked, so the history stays complete. Internal callers must still be able to
+read every linked requirement. The customer cannot read the event or its context.
 
 Current Task, Sprint and exact-reference access governs captured history. During a
 dependency-ordered upgrade, the stored event rule denies ordinary reads while

@@ -46,3 +46,31 @@ registry.category("web_tour.tours").add("agile_portal_task_reopen", {
     {trigger: `${FORM_TITLE}:value(List request)`},
   ],
 });
+
+const STATE_MENU_ITEM = ".project_task_state_selection_menu .dropdown-item";
+
+// Change one task on its form and one on its card, from a freshly loaded board.
+function changeSharedTaskStates(from, to) {
+  const form = ".o_form_view .o_field_widget[name=state] .o_status_label";
+  const card = ".o_kanban_record:contains(Customer request) [name=state]";
+  return [
+    ...OPEN_SHARED_PROJECT,
+    {trigger: ".o_kanban_record:contains(Staff request)", run: "click"},
+    {trigger: `${form}:contains(${from})`, run: "click"},
+    {trigger: `${STATE_MENU_ITEM}:contains(${to})`, run: "click"},
+    {trigger: `${form}:contains(${to})`},
+    {trigger: ".o_back_button a", run: "click"},
+    {trigger: `${card} [title='${from}']`, run: "click"},
+    {trigger: `${STATE_MENU_ITEM}:contains(${to})`, run: "click"},
+    {trigger: `${card} [title='${to}']`},
+    {trigger: "body:not(:has(.o_error_dialog))"},
+  ];
+}
+
+registry.category("web_tour.tours").add("agile_portal_task_done", {
+  steps: () => changeSharedTaskStates("In Progress", "Done"),
+});
+
+registry.category("web_tour.tours").add("agile_portal_task_in_progress", {
+  steps: () => changeSharedTaskStates("Done", "In Progress"),
+});

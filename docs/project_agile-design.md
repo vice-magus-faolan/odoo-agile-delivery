@@ -82,8 +82,18 @@ use one. A failure after that point, such as in another extension, can still lea
 in the numbers.
 
 The starting description of the item type is left out of customer tasks: it can hold
-internal guidance, and the customer would see it. Extensions of task creation must not
-read internal fields as this caller; see `_is_project_sharing_caller`.
+internal guidance, and the customer would see it.
+
+Customers with Edit or Edit with limited access can also complete and reopen the shared
+tasks they can edit. The native write checks the whole change as the customer first.
+Only then are missing environment lines added with elevation, and only for the tasks
+that were changed, not for subtasks the customer may be unable to see. This also applies
+when Odoo moves reopened work with an open blocker to Waiting. Marking work done never
+changes an environment status. Customers still cannot move an existing Agile task to
+another parent.
+
+Extensions of task creation or state changes must not read internal fields as this
+caller; see `_is_project_sharing_caller`.
 
 ## Initial ordinary views and actions
 

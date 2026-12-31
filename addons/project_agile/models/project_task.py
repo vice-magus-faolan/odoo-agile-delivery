@@ -452,10 +452,12 @@ class ProjectTask(models.Model):
             "is_template",
             "parent_id",
         } & values.keys()
-        if changed == {"state"} and self._is_project_sharing_caller():
+        if changed == {"state"} and self.sudo(False)._is_project_sharing_caller():
             # The native write accepted this change as the customer. Only these
             # tasks need their internal lines: a state never changes whether
             # subtasks, which can be hidden from the customer, track environments.
+            # Odoo moves blocked work to Waiting in a nested, elevated write, so
+            # look at the user behind the write and not at its elevation.
             self.sudo()._sync_environment_statuses()
         elif changed:
             affected = self.with_context(active_test=False)
@@ -573,7 +575,10 @@ class ProjectTask(models.Model):
         values = []
         for task in tasks:
             for environment in task.project_id.agile_environment_ids.filtered("active"):
-                if (task.id, environment.id) not in pairs:
+                pair = (task.id, environment.id)
+                if pair not in pairs:
+                    # A request can name the same task more than once.
+                    pairs.add(pair)
                     values.append(
                         {"task_id": task.id, "environment_id": environment.id}
                     )

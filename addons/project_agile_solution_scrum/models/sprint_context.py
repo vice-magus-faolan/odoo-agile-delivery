@@ -309,8 +309,10 @@ class SprintTrace(models.Model):
         claim_records(tasks, allow_referencing=True)
         # Re-read under shared Task locks. Private boolean completeness only;
         # inaccessible links cannot be silently omitted and labelled empty.
-        links = links_model.search([("task_id", "in", tasks.ids)])
-        total = links_model.sudo().search_count([("task_id", "in", tasks.ids)])
+        # Name active links: the caller's context can include retired ones.
+        current_links = [("task_id", "in", tasks.ids), ("active", "=", True)]
+        links = links_model.search(current_links)
+        total = links_model.sudo().search_count(current_links)
         if total != len(links):
             raise AccessError(
                 _("Exact requirement context is unavailable under current access.")

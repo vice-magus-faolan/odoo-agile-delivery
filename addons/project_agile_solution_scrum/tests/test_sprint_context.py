@@ -1,6 +1,7 @@
 """Native event semantics and exact frozen requirement context, never live aliases."""
 
 import json
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -400,11 +401,8 @@ class TestSolutionSprintContext(TestSolutionTaskTrace):
         revision.with_user(self.user).action_approve()
         self.assertEqual(revision.approved_by_id, self.user)
 
-    def test_customer_completion_captures_context_they_cannot_read(self):
-        requirement, sprint = self._requirement(), self._sprint()
-        linked, unlinked = self._task(), self._task()
-        self._link(requirement, linked)
-        (linked | unlinked).write({"sprint_id": sprint.id})
+    def _share_with_portal(self):
+        """Use the native Share wizard, without sending invitations."""
         self.project.privacy_visibility = "portal"
         self.env["project.share.wizard"].with_user(self.manager).create(
             {
@@ -421,6 +419,82 @@ class TestSolutionSprintContext(TestSolutionTaskTrace):
                 ],
             }
         ).action_share_record()
+
+    def test_events_capture_only_active_links_in_any_caller_context(self):
+        current, retired = self._requirement(), self._requirement()
+        sprint, mixed, withdrawn = self._sprint(), self._task(), self._task()
+        tasks = mixed | withdrawn
+        self._link(current, mixed)
+        for task in tasks:
+            self._link(retired, task).action_retire("SYNTHETIC replaced coverage")
+        tasks.write({"sprint_id": sprint.id})
+        self._share_with_portal()
+        expected = (
+            (mixed, "captured", current),
+            (withdrawn, "empty", current.browse()),
+        )
+        sprint.with_context(active_test=False).action_start()
+        for task, status, requirement in expected:
+            with self.subTest(event_type="committed", status=status):
+                event = self._events(task, "committed")
+                self.assertEqual(event.solution_capture_status, status)
+                self.assertEqual(
+                    self._contexts(event).requirement_revision_id, requirement
+                )
+        for user, active_test, (state, event_type) in product(
+            (self.portal, self.user),
+            (True, False),
+            (("1_done", "completed"), ("01_in_progress", "reopened")),
+        ):
+            earlier = {task: self._events(task, event_type) for task in tasks}
+            caller = tasks.with_user(user).with_context(active_test=active_test)
+            caller.write({"state": state})
+            for task, status, requirement in expected:
+                with self.subTest(
+                    user=user.login,
+                    active_test=active_test,
+                    event_type=event_type,
+                    status=status,
+                ):
+                    event = self._events(task, event_type) - earlier[task]
+                    self.assertEqual(len(event), 1)
+                    self.assertEqual(event.actor_id, user)
+                    self.assertEqual(event.solution_capture_status, status)
+                    self.assertEqual(
+                        self._contexts(event).requirement_revision_id, requirement
+                    )
+
+    def test_only_hidden_active_links_refuse_internal_completion(self):
+        current, retired = self._requirement(), self._requirement()
+        sprint, task = self._sprint(), self._task()
+        self._link(current, task)
+        self._link(retired, task).action_retire("SYNTHETIC replaced coverage")
+        task.write({"sprint_id": sprint.id})
+        sprint.action_start()
+        completed = [("task_id", "=", task.id), ("event_type", "=", "completed")]
+        rule = self._hide("project.agile.requirement.revision", current)
+        for active_test in (True, False):
+            caller = task.with_user(self.user).with_context(active_test=active_test)
+            with self.subTest(active_test=active_test):
+                with self.assertRaises(AccessError):
+                    caller.write({"state": "1_done"})
+                self.env.invalidate_all()
+                self.assertEqual(task.state, "01_in_progress")
+                self.assertFalse(
+                    self.env["project.sprint.scope.event"].search(completed)
+                )
+        rule.unlink()
+        self._hide("project.agile.requirement.revision", retired)
+        caller.write({"state": "1_done"})
+        event = self._events(task, "completed")
+        self.assertEqual(self._contexts(event).requirement_revision_id, current)
+
+    def test_customer_completion_captures_context_they_cannot_read(self):
+        requirement, sprint = self._requirement(), self._sprint()
+        linked, unlinked = self._task(), self._task()
+        self._link(requirement, linked)
+        (linked | unlinked).write({"sprint_id": sprint.id})
+        self._share_with_portal()
         sprint.action_start()
         for state in ("1_done", "1_done", "01_in_progress"):
             (linked | unlinked).with_user(self.portal).write({"state": state})

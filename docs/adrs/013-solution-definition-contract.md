@@ -384,6 +384,9 @@ sealed requirement content and specification number/state. Context edges are uni
 event/requirement revision. Status distinguishes `captured`, observed `empty`, and
 `not_available` for history predating the bridge. There is no backfill.
 
+Retired links are never captured or counted, even when the caller's context includes
+archived records. Work with only retired links is recorded as `empty`.
+
 Draft/unapproved context is labeled and sealed, not approved by Sprint commitment. Later
 edits, links or approval cannot change historical events. Capture uses the same Task
 claim as competing link/scope changes and preserves native close/Task ordering and

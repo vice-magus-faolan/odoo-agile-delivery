@@ -1,3 +1,4 @@
+from odoo import Command
 from odoo.exceptions import AccessError
 from odoo.tests import tagged
 
@@ -92,6 +93,24 @@ class TestSprintProjectSharing(SprintSharingCommon):
         self.assertEqual(
             [(event[0], event[1]) for event in completed],
             [(task.sudo(), "completed") for task in tasks],
+        )
+
+    def test_reopening_blocked_work_records_one_event(self):
+        self.project.allow_task_dependencies = True
+        blocker = self._task(self.manager, self.project, "Open blocker")
+        task = self._scheduled(self.manager)
+        self.sprint.action_start()
+        self._set_state(task, self.editor, "1_done")
+        task.write({"depend_on_ids": [Command.link(blocker.id)]})
+        before = self._history(task)
+        # Odoo then moves the task to Waiting, which is not another transition.
+        task.with_user(self.editor).write({"state": "01_in_progress"})
+        self.env.flush_all()
+        self.env.invalidate_all()
+        self.assertEqual(task.state, "04_waiting_normal")
+        self.assertEqual(
+            self._history(task),
+            [*before, (task.sudo(), "reopened", self.editor, 5)],
         )
 
     def test_refused_change_records_no_history(self):

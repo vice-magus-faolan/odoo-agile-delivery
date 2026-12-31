@@ -558,6 +558,70 @@ class TestProjectSharingState(ProjectSharingStateCommon):
             with self.assertRaises(AccessError):
                 self.env[model].with_user(self.limited).search([])
 
+    def test_reopening_blocked_work_leaves_subtasks_to_internal_users(self):
+        """Odoo moves blocked work to Waiting in a second, elevated write."""
+        self.item_type.allowed_child_type_ids = self.item_type
+        self.tracked.allow_task_dependencies = True
+        blocker = self._task(self.manager, self.tracked, "Open blocker")
+        families = {}
+        for user in (self.editor, self.limited, self.manager):
+            parent = self._task(self.manager, self.tracked, "Blocked parent")
+            child = self._task(
+                self.manager, self.tracked, "Hidden child", parent_id=parent.id
+            )
+            child.message_unsubscribe(self.limited.partner_id.ids)
+            (parent | child).write({"state": "1_done"})
+            parent.write({"depend_on_ids": [Command.link(blocker.id)]})
+            families[user] = parent, child
+        with self.assertRaises(AccessError):
+            families[self.limited][1].with_user(self.limited).read(["name"])
+        production = self.tracked.agile_environment_ids
+        staging = self.env["project.agile.environment"].create(
+            {"name": "Staging", "project_id": self.tracked.id}
+        )
+        for user, (parent, child) in families.items():
+            with self.subTest(user=user.login):
+                self.assertEqual((parent | child).mapped("state"), ["1_done"] * 2)
+                parent.with_user(user).write({"state": "01_in_progress"})
+                self.env.flush_all()
+                self.env.invalidate_all()
+                self.assertEqual(parent.state, "04_waiting_normal")
+                lines = parent.agile_environment_status_ids
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(lines.environment_id, production | staging)
+                added = lines.filtered(lambda line: line.environment_id == staging)
+                self.assertEqual(added.actor_id, user)
+                self.assertEqual(child.state, "1_done")
+                self.assertEqual(
+                    child.agile_environment_status_ids.environment_id,
+                    production | staging if user == self.manager else production,
+                )
+
+    def test_repeated_ids_add_one_line_per_task_and_environment(self):
+        for user in (self.editor, self.limited, self.manager):
+            with self.subTest(user=user.login):
+                tasks = self._task(self.manager, self.tracked, "First")
+                tasks |= self._task(self.manager, self.tracked, "Second")
+                retained = tasks.agile_environment_status_ids
+                retained.write({"status": "done"})
+                tasks.write({"state": "1_done"})
+                environment = self.env["project.agile.environment"].create(
+                    {"name": f"Added for {user.login}", "project_id": self.tracked.id}
+                )
+                # A request can name the same record more than once.
+                repeated = self.env["project.task"].with_user(user)
+                repeated = repeated.browse([*tasks.ids, *tasks.ids])
+                repeated.write({"state": "01_in_progress"})
+                self.env.flush_all()
+                self.env.invalidate_all()
+                self.assertEqual(set(tasks.mapped("state")), {"01_in_progress"})
+                added = tasks.agile_environment_status_ids - retained
+                self.assertEqual(len(added), 2)
+                self.assertEqual(added.task_id, tasks)
+                self.assertEqual(added.environment_id, environment)
+                self.assertEqual(set(added.mapped("status")), {"todo"})
+                self.assertEqual(set(retained.mapped("status")), {"done"})
+
     def test_unauthorized_callers_change_nothing(self):
         own = self._task(self.editor, self.tracked, "Shared")
         hidden = self._task(self.manager, self.tracked, "Not followed")

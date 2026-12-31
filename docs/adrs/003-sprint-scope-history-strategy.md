@@ -24,6 +24,10 @@ records `reopened`. Folded stages and `is_closed` are not completion signals:
 `1_canceled` is closed but not completed. Pre-write values make repeated writes
 idempotent across bulk, UI and RPC paths.
 
+A customer who can edit a shared Task can complete or reopen it without access to
+Sprints, points or history. After the native write accepts the change as the customer,
+the event is recorded with elevation and names the customer as its actor.
+
 At start, every `committed` event for an already-done Task is followed by `completed`.
 Later completion events occur only while the assigned Sprint is active. Task changes
 after close cannot rewrite the closed ledger. Ordinary users cannot create, edit or

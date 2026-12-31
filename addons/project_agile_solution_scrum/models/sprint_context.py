@@ -2,7 +2,7 @@
 
 import json
 
-from odoo import _, api, fields, models
+from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.fields import Domain
 
@@ -291,14 +291,21 @@ class SprintTrace(models.Model):
     def _append_scope_events(self, event_type, tasks, **kwargs):
         """Delegate all native event values and lifecycle semantics unchanged."""
         self.ensure_one()
-        caller = self.sudo(False)
-        caller.check_access("read")
+        reader = self.sudo(False)
         # Ordinary authorized Task completion must not require Solution Manager
         # privileges. Link creation already sealed content; capture is read-only.
         tasks = tasks.sudo(False)
+        customer = tasks._is_project_sharing_caller()
+        if customer:
+            # Customers can finish shared work but never read its Sprint or
+            # requirements. The system reads that context for the internal
+            # history. check_task still requires the customer's own write access,
+            # and only internal users can read what is captured.
+            reader = self.with_user(SUPERUSER_ID)
+        reader.check_access("read")
         for task in tasks:
-            check_task(task, caller.project_id, active=False)
-        links_model = self.env["project.agile.requirement.task.link"].sudo(False)
+            check_task(task, reader.project_id, active=False)
+        links_model = reader.env["project.agile.requirement.task.link"]
         claim_records(tasks, allow_referencing=True)
         # Re-read under shared Task locks. Private boolean completeness only;
         # inaccessible links cannot be silently omitted and labelled empty.
@@ -309,7 +316,9 @@ class SprintTrace(models.Model):
                 _("Exact requirement context is unavailable under current access.")
             )
         with self.env.cr.savepoint():
-            events = super()._append_scope_events(event_type, tasks, **kwargs)
+            events = super()._append_scope_events(
+                event_type, tasks.sudo() if customer else tasks, **kwargs
+            )
             for event in events:
                 # filtered consumes this predicate before the next event.
                 current = links.filtered(

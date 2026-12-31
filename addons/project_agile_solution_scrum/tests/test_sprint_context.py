@@ -399,3 +399,55 @@ class TestSolutionSprintContext(TestSolutionTaskTrace):
         revision.document_id.write({"approver_id": self.user.id})
         revision.with_user(self.user).action_approve()
         self.assertEqual(revision.approved_by_id, self.user)
+
+    def test_customer_completion_captures_context_they_cannot_read(self):
+        requirement, sprint = self._requirement(), self._sprint()
+        linked, unlinked = self._task(), self._task()
+        self._link(requirement, linked)
+        (linked | unlinked).write({"sprint_id": sprint.id})
+        self.project.privacy_visibility = "portal"
+        self.env["project.share.wizard"].with_user(self.manager).create(
+            {
+                "res_model": "project.project",
+                "res_id": self.project.id,
+                "collaborator_ids": [
+                    Command.create(
+                        {
+                            "partner_id": self.portal.partner_id.id,
+                            "access_mode": "edit",
+                            "send_invitation": False,
+                        }
+                    )
+                ],
+            }
+        ).action_share_record()
+        sprint.action_start()
+        for state in ("1_done", "1_done", "01_in_progress"):
+            (linked | unlinked).with_user(self.portal).write({"state": state})
+        for event_type in ("completed", "reopened"):
+            for task, status in ((linked, "captured"), (unlinked, "empty")):
+                event = self._events(task, event_type)
+                self.assertEqual(len(event), 1)
+                self.assertEqual(event.actor_id, self.portal)
+                self.assertEqual(event.solution_capture_status, status)
+            context = self._contexts(self._events(linked, event_type))
+            self.assertEqual(context.requirement_revision_id, requirement)
+            self.assertEqual(
+                json.loads(context.payload_json)["requirement"]["revision_id"],
+                requirement.id,
+            )
+        for model in (
+            "project.sprint.scope.event",
+            "project.agile.solution.sprint.context",
+            "project.agile.requirement.task.link",
+            "project.agile.requirement.revision",
+        ):
+            with self.assertRaises(AccessError):
+                self.env[model].with_user(self.portal).search([])
+        # Without permission to change the task there is nothing to record.
+        self.env["project.collaborator"].search(
+            [("project_id", "=", self.project.id)]
+        ).unlink()
+        with self.assertRaises(AccessError):
+            linked.with_user(self.portal).write({"state": "1_done"})
+        self.assertEqual(len(self._events(linked, "completed")), 1)

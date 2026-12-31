@@ -442,3 +442,224 @@ class TestProjectSharingTour(HttpCase, ProjectSharingCommon):
 
     def test_limited_collaborator_creates_from_board_and_list(self):
         self._customer_journey("edit_limited")
+
+
+class ProjectSharingStateCommon(ProjectSharingCommon):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.editor = cls._portal("state_editor")
+        cls.limited = cls._portal("state_limited")
+        cls.modes = {cls.editor: "edit", cls.limited: "edit_limited"}
+
+    def _task(self, author, project, name, **values):
+        """Work added after sharing, so current collaborators follow it."""
+        tasks = self.env["project.task"].with_user(author)
+        task = tasks.with_context(default_project_id=project.id).create(
+            {"name": name, **values}
+        )
+        return tasks.browse(task.id)
+
+    def _set_state(self, task, user, state):
+        """Save as this caller, then drop everything the save left in memory."""
+        caller = self.env["project.task"].with_user(user).browse(task.ids)
+        self.assertFalse(caller.env.su)
+        caller.write({"state": state})
+        self.env.flush_all()
+        self.env.invalidate_all()
+        self.assertEqual(set(caller.mapped("state")), {state})
+        return caller
+
+
+@tagged("post_install", "-at_install")
+class TestProjectSharingState(ProjectSharingStateCommon):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.reader = cls._portal("state_reader")
+        cls.outsider = cls._portal("state_outsider")
+        cls.tracked = cls._project("PSDTRACK", cls.item_type)
+        cls.untracked = cls._project("PSDPLAIN", agile_environment_ids=[])
+        cls.plain = cls._project(
+            False, agile_enabled=False, agile_environment_ids=[], type_ids=[]
+        )
+        for project in cls.tracked | cls.untracked | cls.plain:
+            cls._share(project, {**cls.modes, cls.reader: "read"})
+        cls.other = cls._project("PSDOTHER", cls.item_type)
+        cls._share(cls.other, {cls.outsider: "edit"})
+
+    def _private_values(self, task):
+        task = task.sudo()
+        return (
+            task.agile_key,
+            task.agile_item_type_id,
+            task.agile_tracks_environments,
+            task.agile_environment_status_ids.mapped(
+                lambda line: (line.environment_id, line.status, line.actor_id)
+            ),
+            task.stage_id,
+            task.message_partner_ids,
+        )
+
+    def test_customers_complete_and_reopen_shared_work(self):
+        for project in self.tracked | self.untracked | self.plain:
+            for author in (self.manager, self.editor, self.limited):
+                task = self._task(author, project, "Shared work")
+                self.assertEqual(
+                    len(task.sudo().agile_environment_status_ids),
+                    len(project.agile_environment_ids),
+                )
+                task.sudo().message_subscribe(self.limited.partner_id.ids)
+                before = self._private_values(task)
+                for user in (self.editor, self.limited, self.manager):
+                    with self.subTest(
+                        project=project.agile_key, author=author.login, user=user.login
+                    ):
+                        self._set_state(task, user, "1_done")
+                        self.assertTrue(task.sudo().is_closed)
+                        self._set_state(task, user, "1_done")
+                        self._set_state(task, user, "01_in_progress")
+                        # Finishing work never says that it was deployed.
+                        self.assertEqual(self._private_values(task), before)
+
+    def test_reopening_adds_only_missing_environments_of_that_task(self):
+        self.item_type.allowed_child_type_ids = self.item_type
+        parent = self._task(self.manager, self.tracked, "Parent")
+        child = self._task(
+            self.manager, self.tracked, "Hidden child", parent_id=parent.id
+        )
+        child.message_unsubscribe(self.limited.partner_id.ids)
+        with self.assertRaises(AccessError):
+            child.with_user(self.limited).read(["name"])
+        production = parent.agile_environment_status_ids
+        production.write({"status": "done"})
+        (parent | child).write({"state": "1_done"})
+        # Closed work receives no lines for environments added later.
+        staging = self.env["project.agile.environment"].create(
+            {"name": "Staging", "project_id": self.tracked.id}
+        )
+        self.assertEqual(parent.agile_environment_status_ids, production)
+        self._set_state(parent, self.limited, "01_in_progress")
+        added = parent.agile_environment_status_ids - production
+        self.assertEqual(added.environment_id, staging)
+        self.assertEqual(added.status, "todo")
+        self.assertEqual(added.actor_id, self.limited)
+        # The line has its own internal discussion.
+        self.assertNotIn(self.limited.partner_id, added.message_partner_ids)
+        self.assertEqual(production.status, "done")
+        self.assertEqual(production.actor_id, self.manager)
+        self.assertEqual(child.state, "1_done")
+        self.assertNotIn(staging, child.agile_environment_status_ids.environment_id)
+        lines = parent.agile_environment_status_ids
+        self._set_state(parent, self.limited, "1_done")
+        self._set_state(parent, self.limited, "01_in_progress")
+        self.assertEqual(parent.agile_environment_status_ids, lines)
+        for model in ("project.task.environment.status", "project.agile.environment"):
+            with self.assertRaises(AccessError):
+                self.env[model].with_user(self.limited).search([])
+
+    def test_unauthorized_callers_change_nothing(self):
+        own = self._task(self.editor, self.tracked, "Shared")
+        hidden = self._task(self.manager, self.tracked, "Not followed")
+        hidden.message_unsubscribe(self.limited.partner_id.ids)
+        own.sudo().message_subscribe(self.limited.partner_id.ids)
+        foreign = self._task(self.outsider, self.other, "Other client")
+        work = (own | hidden | foreign).sudo()
+        self.env["project.agile.environment"].create(
+            {"name": "Staging", "project_id": self.tracked.id}
+        )
+        before = [self._private_values(task) for task in work]
+        for user, tasks in (
+            (self.reader, own),
+            (self.outsider, own),
+            (self.editor, foreign),
+            (self.limited, hidden),
+            (self.editor, own | foreign),
+            (self.limited, own | hidden),
+        ):
+            with self.subTest(user=user.login, tasks=tasks.mapped("name")):
+                with self.assertRaises(AccessError):
+                    tasks.with_user(user).write({"state": "1_done"})
+                self.env.invalidate_all()
+                self.assertEqual(set(work.mapped("state")), {"01_in_progress"})
+                self.assertEqual([self._private_values(task) for task in work], before)
+
+    def test_state_change_does_not_carry_private_input(self):
+        task = self._task(self.editor, self.tracked, "Shared")
+        before = self._private_values(task)
+        for values in (
+            {"agile_key": "PSDTRACK-99"},
+            {"agile_key": task.sudo().agile_key},
+            {"agile_item_type_id": False},
+            {"agile_story_points": 5},
+            {"agile_tracks_environments": False},
+            {"agile_environment_status_ids": []},
+            {"project_id": self.other.id},
+            {"active": False},
+        ):
+            with self.subTest(values=values), self.assertRaises(AccessError):
+                task.write({"state": "1_done", **values})
+            self.env.invalidate_all()
+            self.assertEqual(task.state, "01_in_progress")
+            self.assertEqual(self._private_values(task), before)
+
+    def test_client_context_cannot_shape_internal_lines(self):
+        task = self._task(self.editor, self.tracked, "Shared")
+        self._set_state(task, self.editor, "1_done")
+        self.env["project.agile.environment"].create(
+            {"name": "Staging", "project_id": self.tracked.id}
+        )
+        with self.assertRaises(AccessError):
+            task.with_context(default_agile_tracks_environments=True).write(
+                {"state": "01_in_progress"}
+            )
+        task.with_context(
+            default_status="verified", default_actor_id=self.manager.id
+        ).write({"state": "01_in_progress"})
+        lines = task.sudo().agile_environment_status_ids
+        self.assertEqual(lines.mapped("status"), ["todo", "todo"])
+        self.assertEqual(lines.actor_id, self.editor)
+
+
+class ProjectSharingStateTourCommon(HttpCase, ProjectSharingStateCommon):
+    def _change_in_browser(self, user, tasks, state):
+        """Every tour starts a new session, so it first shows what was stored."""
+        tours = {
+            "1_done": "agile_portal_task_done",
+            "01_in_progress": "agile_portal_task_in_progress",
+        }
+        self.start_tour("/my/projects", tours[state], login=user.login)
+        self.env.invalidate_all()
+        self.assertEqual(tasks.mapped("state"), [state, state])
+
+
+@tagged("post_install", "-at_install")
+class TestProjectSharingStateTour(ProjectSharingStateTourCommon):
+    def _customer_journey(self, mode):
+        no_environments = {"agile_environment_ids": []}
+        for key, item_type, values in (
+            ("PSSTATET", self.item_type, {}),
+            ("PSSTATEN", None, no_environments),
+            (False, None, {"agile_enabled": False, **no_environments}),
+        ):
+            with self.subTest(mode=mode, key=key):
+                user = self._portal(f"{key or 'plain'}_{mode}".lower())
+                project = self._project(key, item_type, **values)
+                self._share(project, {user: mode})
+                tasks = (
+                    self._task(self.manager, project, "Staff request")
+                    | self._task(user, project, "Customer request")
+                ).sudo()
+                for state in ("1_done", "01_in_progress"):
+                    self._change_in_browser(user, tasks, state)
+                    lines = tasks.agile_environment_status_ids
+                    self.assertEqual(
+                        lines.mapped("status"),
+                        ["todo"] * 2 * len(project.agile_environment_ids),
+                    )
+
+    def test_edit_collaborator_completes_and_reopens_work(self):
+        self._customer_journey("edit")
+
+    def test_limited_collaborator_completes_and_reopens_work(self):
+        self._customer_journey("edit_limited")

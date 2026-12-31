@@ -390,6 +390,11 @@ claim as competing link/scope changes and preserves native close/Task ordering a
 complete rollback; no extra Solution-wide capture write is needed. It changes no native
 Sprint assignment, state, points or analytics formulas.
 
+A customer completing or reopening a shared Task cannot read its Sprint or requirements.
+For these events the system reads the exact links, after the customer's own Task write
+access is checked, so the history stays complete. Internal callers must still be able to
+read every linked requirement. The customer cannot read the event or its context.
+
 Current Task, Sprint and exact-reference access governs captured history. During a
 dependency-ordered upgrade, the stored event rule denies ordinary reads while
 `solution_native_access` is not yet registered; it does not fall back to privileged or

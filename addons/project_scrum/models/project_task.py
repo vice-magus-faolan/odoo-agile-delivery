@@ -309,7 +309,14 @@ class ProjectTask(models.Model):
                 original_sprints, original_story_points
             )
         if track_completion:
-            self._track_active_sprint_completion_edges(
+            # One event per task, even when a request names a task twice.
+            tasks = self.browse(original_done_states)
+            if self._is_project_sharing_caller():
+                # The native write accepted this change as the customer, who cannot
+                # read Sprints, points or history. Elevation only records what
+                # happened; the customer remains the actor of the event.
+                tasks = tasks.sudo()
+            tasks._track_active_sprint_completion_edges(
                 original_sprints, original_done_states, track_sprint_assignment
             )
         return result
